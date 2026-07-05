@@ -2,6 +2,9 @@ import React from 'react';
 import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement, PrintingConfig } from '../types/publishing';
 import { PUBLISHING_TOKENS } from '../types/tokens';
 
+/** Round to 2 decimal places to prevent sub-pixel drift (Task 28) */
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
 interface PreviewRendererProps {
   leftPage: PageDefinition | null;
   rightPage: PageDefinition | null;
@@ -12,7 +15,7 @@ interface PreviewRendererProps {
   onPageClick?: (pageIndex: number) => void;
 }
 
-export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
+export const PreviewRenderer = React.memo<PreviewRendererProps>(({
   leftPage,
   rightPage,
   printing,
@@ -48,7 +51,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
       ? trimDetails.defaultMargins
       : printing.customMargins;
 
-    let leftMargin = printing.mirrorMargins ? (page.isRightPage ? margins.inner : margins.outer) : margins.outer;
+    let leftMargin = printing.mirrorMargins ? (page.isRightPage ? margins.inner : margins.outer) : margins.inner;
     let rightMargin = printing.mirrorMargins ? (page.isRightPage ? margins.outer : margins.inner) : margins.outer;
     let topMargin = margins.top;
     let bottomMargin = margins.bottom;
@@ -123,7 +126,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
               [ Blank Page ]
             </text>
           ) : (
-            page.elements.map((el, idx) => renderSvgElement(el, idx, page.pageIndex, onElementClick))
+            page.elements.map((el, idx) => renderSvgElement(el, idx, page.pageIndex, onElementClick, onPageClick))
           )}
         </svg>
 
@@ -159,23 +162,38 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
       </div>
     </div>
   );
-};
+});
 
 function renderSvgElement(
   el: VisualElement,
   key: number,
   pageIndex: number,
-  onElementClick?: (el: VisualElement, pageIndex: number, clientRect: DOMRect) => void
+  onElementClick?: (el: VisualElement, pageIndex: number, clientRect: DOMRect) => void,
+  onPageClick?: (pageIndex: number) => void
 ) {
-  const clickHandler = el.context ? (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    onElementClick?.(el, pageIndex, e.currentTarget.getBoundingClientRect());
-  } : undefined;
+  const linkPageNumber = el.type === 'text' ? el.linkPageNumber : undefined;
+
+  const clickHandler = linkPageNumber
+    ? (e: React.MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onPageClick?.(linkPageNumber - 1);
+      }
+    : el.context
+    ? (e: React.MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onElementClick?.(el, pageIndex, e.currentTarget.getBoundingClientRect());
+      }
+    : undefined;
 
   const interactiveProps = clickHandler ? {
     onClick: clickHandler,
-    className: "cursor-pointer hover:opacity-60 hover:stroke-amber-600 hover:fill-amber-600 transition-all duration-150",
+    className: `cursor-pointer hover:opacity-60 transition-all duration-150 ${
+      linkPageNumber
+        ? 'hover:stroke-blue-600 hover:fill-blue-600 underline'
+        : 'hover:stroke-amber-600 hover:fill-amber-600'
+    }`,
   } : {};
 
   switch (el.type) {
@@ -205,15 +223,30 @@ function renderSvgElement(
           textAnchor={alignMap[el.align || 'left'] as "start" | "middle" | "end"}
           style={{
             fontFamily: resolvedFont,
-            fontSize: `${el.size}px`,
+            fontSize: el.size,
             fontStyle,
             fontWeight,
             fontVariant: variant,
+            textDecoration: el.underline && el.strikethrough
+              ? 'underline line-through'
+              : el.underline
+              ? 'underline'
+              : el.strikethrough
+              ? 'line-through'
+              : 'none',
             fill: el.color || '#000000',
           }}
           {...interactiveProps}
         >
-          {el.text}
+          {el.text.split('\n').map((line, lineIdx) => (
+            <tspan
+              key={lineIdx}
+              x={el.x}
+              dy={lineIdx === 0 ? 0 : '1.2em'}
+            >
+              {line}
+            </tspan>
+          ))}
         </text>
       );
     }
@@ -285,29 +318,55 @@ function renderSvgElement(
 
 function renderSvgPattern(el: VisualElement & { type: 'pattern' }, key: number) {
   const { x, y, w, h, spacing, thickness, color, dotSize, dotOpacity } = el;
+  if (spacing <= 0) return null;
 
   switch (el.style) {
     case 'blank':
       return null;
 
+    case 'sketchbook': {
+      return (
+        <g key={key}>
+          <rect
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            stroke={color}
+            strokeWidth={thickness}
+            fill="none"
+          />
+          <rect
+            x={x + 3}
+            y={y + 3}
+            width={w - 6}
+            height={h - 6}
+            stroke={color}
+            strokeWidth={thickness}
+            fill="none"
+          />
+        </g>
+      );
+    }
+
     case 'ruled':
     case 'college-ruled':
     case 'wide-ruled': {
       const lines = [];
-      let currY = y + spacing;
-      while (currY <= y + h) {
+      let currY = round2(y + spacing);
+      while (currY <= round2(y + h)) {
         lines.push(
           <line
             key={`l-${currY}`}
-            x1={x}
+            x1={round2(x)}
             y1={currY}
-            x2={x + w}
+            x2={round2(x + w)}
             y2={currY}
             stroke={color}
             strokeWidth={thickness}
           />
         );
-        currY += spacing;
+        currY = round2(currY + spacing);
       }
       return <g key={key}>{lines}</g>;
     }
@@ -316,8 +375,8 @@ function renderSvgPattern(el: VisualElement & { type: 'pattern' }, key: number) 
       const dots = [];
       const r = dotSize || 0.75;
       const opacity = dotOpacity !== undefined ? dotOpacity / 100 : 1;
-      for (let currX = x; currX <= x + w; currX += spacing) {
-        for (let currY = y; currY <= y + h; currY += spacing) {
+      for (let currX = round2(x); currX <= round2(x + w); currX = round2(currX + spacing)) {
+        for (let currY = round2(y); currY <= round2(y + h); currY = round2(currY + spacing)) {
           dots.push(
             <circle
               key={`d-${currX}-${currY}`}
@@ -336,26 +395,26 @@ function renderSvgPattern(el: VisualElement & { type: 'pattern' }, key: number) 
     case 'graph':
     case 'engineering-grid': {
       const grid = [];
-      for (let currX = x; currX <= x + w; currX += spacing) {
-        grid.push(<line key={`v-${currX}`} x1={currX} y1={y} x2={currX} y2={y + h} stroke={color} strokeWidth={thickness} />);
+      for (let currX = round2(x); currX <= round2(x + w); currX = round2(currX + spacing)) {
+        grid.push(<line key={`v-${currX}`} x1={currX} y1={round2(y)} x2={currX} y2={round2(y + h)} stroke={color} strokeWidth={thickness} />);
       }
-      for (let currY = y; currY <= y + h; currY += spacing) {
-        grid.push(<line key={`h-${currY}`} x1={x} y1={currY} x2={x + w} y2={currY} stroke={color} strokeWidth={thickness} />);
+      for (let currY = round2(y); currY <= round2(y + h); currY = round2(currY + spacing)) {
+        grid.push(<line key={`h-${currY}`} x1={round2(x)} y1={currY} x2={round2(x + w)} y2={currY} stroke={color} strokeWidth={thickness} />);
       }
       return <g key={key}>{grid}</g>;
     }
 
     case 'checklist': {
       const items = [];
-      let currY = y + spacing;
-      while (currY <= y + h) {
+      let currY = round2(y + spacing);
+      while (currY <= round2(y + h)) {
         items.push(
           <g key={`c-${currY}`}>
-            <rect x={x} y={currY - 8} width={8} height={8} stroke={color} strokeWidth={thickness} fill="none" />
-            <line x1={x + 15} y1={currY} x2={x + w} y2={currY} stroke={color} strokeWidth={thickness} />
+            <rect x={round2(x)} y={round2(currY - 8)} width={8} height={8} stroke={color} strokeWidth={thickness} fill="none" />
+            <line x1={round2(x + 15)} y1={currY} x2={round2(x + w)} y2={currY} stroke={color} strokeWidth={thickness} />
           </g>
         );
-        currY += spacing;
+        currY = round2(currY + spacing);
       }
       return <g key={key}>{items}</g>;
     }

@@ -22,17 +22,30 @@ export function validateBook(config: BookProject, pages: PageDefinition[]): Vali
 
   // 2. Page Count Limits
   const pageCount = pages.length;
-  if (pageCount < 24) {
+  let minPages = 24;
+  let maxPages = 828;
+  let limitDesc = 'white paper printing';
+
+  if (config.printing.paperType === 'cream') {
+    maxPages = 776;
+    limitDesc = 'cream paper printing';
+  } else if (config.printing.paperType === 'color') {
+    minPages = 72;
+    maxPages = 600;
+    limitDesc = 'color interior printing';
+  }
+
+  if (pageCount < minPages) {
     errors.push({
       type: 'error',
       step: 2,
-      message: `Page count (${pageCount}) is below the absolute KDP minimum of 24 pages for standard paperbacks.`,
+      message: `Page count (${pageCount}) is below the KDP minimum of ${minPages} pages for ${limitDesc}.`,
     });
-  } else if (pageCount > 828) {
+  } else if (pageCount > maxPages) {
     errors.push({
       type: 'error',
       step: 2,
-      message: `Page count (${pageCount}) exceeds the KDP maximum paperback limit of 828 pages for white paper printing.`,
+      message: `Page count (${pageCount}) exceeds the KDP maximum limit of ${maxPages} pages for ${limitDesc}.`,
     });
   }
 
@@ -149,7 +162,10 @@ export function validateBook(config: BookProject, pages: PageDefinition[]): Vali
 
     p.elements.forEach((el) => {
       if (el.type === 'text') {
-        if (el.x < xMin - 2 || el.x > xMax + 2 || el.y < yMin - 15 || el.y > yMax + 15) {
+        const fontSize = el.size || 10;
+        const topEdge = el.y - fontSize * 0.8;
+        const bottomEdge = el.y + fontSize * 0.25;
+        if (el.x < xMin - 2 || el.x > xMax + 2 || topEdge < yMin - 2 || bottomEdge > yMax + 2) {
           clipCount++;
         }
       } else if (el.type === 'line') {
@@ -199,8 +215,183 @@ export function validateBook(config: BookProject, pages: PageDefinition[]): Vali
     });
   }
 
+  // 8. DPI Resolution Validation for Image Assets (Task 09)
+  if (config.assets && config.assets.length > 0) {
+    const reqWidth = trimDetails.widthInches * 300;
+    const reqHeight = trimDetails.heightInches * 300;
+    config.assets.forEach((asset) => {
+      if (asset.type === 'image' || asset.type === 'watermark') {
+        if (asset.value.startsWith('data:image/') || (!asset.value.startsWith('http') && asset.value.length > 20)) {
+          const bytes = getBase64HeaderBytes(asset.value);
+          const dims = parsePngDimensions(bytes) || parseJpegDimensions(bytes);
+          if (dims) {
+            if (dims.w < reqWidth || dims.h < reqHeight) {
+              errors.push({
+                type: 'warning',
+                step: 2,
+                message: `Low resolution asset: "${asset.name}" is ${dims.w}x${dims.h} px. For KDP 300 DPI print quality, page-bleed assets should be at least ${reqWidth}x${reqHeight} px.`,
+              });
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // 9. Check for KDP consecutive blank pages limit (Task 10)
+  let consecutiveBlanks = 0;
+  let maxConsecutiveBlanks = 0;
+  pages.forEach((p) => {
+    if (p.isBlank) {
+      consecutiveBlanks++;
+      if (consecutiveBlanks > maxConsecutiveBlanks) {
+        maxConsecutiveBlanks = consecutiveBlanks;
+      }
+    } else {
+      consecutiveBlanks = 0;
+    }
+  });
+
+  if (maxConsecutiveBlanks > 4) {
+    errors.push({
+      type: 'error',
+      step: 3,
+      message: `The book contains ${maxConsecutiveBlanks} consecutive blank pages. KDP print validation guidelines prohibit more than 4 consecutive blank pages in print interiors.`,
+    });
+  }
+
+  // 10. WCAG Contrast Validation for Text Elements (Task 11)
+  const paperBgColor: [number, number, number] = config.printing.paperType === 'cream' ? [253, 248, 226] : [255, 255, 255];
+  let lowContrastCount = 0;
+  pages.forEach((p) => {
+    if (p.isBlank) return;
+    p.elements.forEach((el) => {
+      if (el.type === 'text') {
+        const textRGB: [number, number, number] = el.color ? hexToRgb(el.color) : [0, 0, 0];
+        const ratio = getContrastRatio(textRGB, paperBgColor);
+        const isLargeText = el.size >= 18 || (el.size >= 14 && el.bold);
+        const threshold = isLargeText ? 3.0 : 4.5;
+        if (ratio < threshold) {
+          lowContrastCount++;
+        }
+      }
+    });
+  });
+
+  if (lowContrastCount > 0) {
+    errors.push({
+      type: 'warning',
+      step: 5,
+      message: `Contrast warning: ${lowContrastCount} text element(s) have low contrast against the ${config.printing.paperType} paper background. Ensure contrast ratio is at least 4.5:1 (3:1 for large text) for legibility.`,
+    });
+  }
+
+  // 11. Spine Text / Width Validation (Task 12)
+  let spineMultiplier = 0.00225; // default B&W white paper
+  if (config.metadata.interiorType === 'color') {
+    spineMultiplier = 0.002347;
+  } else if (config.printing.paperType === 'cream') {
+    spineMultiplier = 0.0025;
+  }
+  const spineWidthInches = pageCount * spineMultiplier;
+  const spineWidthMm = spineWidthInches * 25.4;
+
+  if (pageCount < 80) {
+    errors.push({
+      type: 'warning',
+      step: 8,
+      message: `Spine calculation: ${spineWidthInches.toFixed(4)}″ (${spineWidthMm.toFixed(2)} mm). Note: Spine text is only allowed on books with 80+ pages. Your book has ${pageCount} pages, so you cannot print text on the spine.`,
+    });
+  }
+
+  // 12. Page Parity Validation Check (Task 32)
+  config.sections.forEach((sec) => {
+    if (!sec.enabled) return;
+    const secPages = pages.filter((p) => p.sectionId === sec.id);
+    if (secPages.length === 0) return;
+    const firstPage = secPages[0];
+
+    if (['titlePage', 'dedication', 'belongsTo'].includes(sec.template)) {
+      if (!firstPage.isRightPage) {
+        errors.push({
+          type: 'warning',
+          step: 3,
+          message: `The "${sec.name}" section starts on a left-hand page (page ${firstPage.pageIndex + 1}). Professional books typically begin front-matter pages on a right-hand (recto) page.`,
+        });
+      }
+    }
+
+    const isFirstBodySection = config.sections.find((s) => s.type === 'body' && s.enabled)?.id === sec.id;
+    if (isFirstBodySection && !firstPage.isRightPage) {
+      errors.push({
+        type: 'warning',
+        step: 3,
+        message: `The main body content ("${sec.name}") starts on a left-hand page (page ${firstPage.pageIndex + 1}). Professional books typically begin the main body content on a right-hand (recto) page.`,
+      });
+    }
+  });
+
   return {
     isValid: !errors.some((e) => e.type === 'error'),
     errors,
   };
+}
+
+function getLuminance(r: number, g: number, b: number): number {
+  const a = [r, g, b].map((v) => {
+    v /= 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722;
+}
+
+function getContrastRatio(rgb1: [number, number, number], rgb2: [number, number, number]): number {
+  const l1 = getLuminance(rgb1[0], rgb1[1], rgb1[2]);
+  const l2 = getLuminance(rgb2[0], rgb2[1], rgb2[2]);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const r = parseInt(clean.substring(0, 2), 16) || 0;
+  const g = parseInt(clean.substring(2, 4), 16) || 0;
+  const b = parseInt(clean.substring(4, 6), 16) || 0;
+  return [r, g, b];
+}
+
+function getBase64HeaderBytes(base64Str: string): Uint8Array {
+  const commaIdx = base64Str.indexOf(',');
+  const pureBase64 = commaIdx !== -1 ? base64Str.substring(commaIdx + 1) : base64Str;
+  try {
+    const binaryPrefix = atob(pureBase64.substring(0, 500));
+    const bytes = new Uint8Array(binaryPrefix.length);
+    for (let i = 0; i < binaryPrefix.length; i++) {
+      bytes[i] = binaryPrefix.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+function parsePngDimensions(bytes: Uint8Array): { w: number; h: number } | null {
+  if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return null;
+  if (bytes.length < 24) return null;
+  const w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+  const h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+  return { w, h };
+}
+
+function parseJpegDimensions(bytes: Uint8Array): { w: number; h: number } | null {
+  if (bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
+  let i = 2;
+  while (i < bytes.length - 9) {
+    if (bytes[i] === 0xFF && (bytes[i+1] === 0xC0 || bytes[i+1] === 0xC2)) {
+      const h = (bytes[i + 5] << 8) | bytes[i + 6];
+      const w = (bytes[i + 7] << 8) | bytes[i + 8];
+      return { w, h };
+    }
+    i++;
+  }
+  return null;
 }

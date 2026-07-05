@@ -3,7 +3,7 @@
 export const PUBLISHING_TOKENS = {
   colors: {
     black: '#000000',
-    gray: '#8a8a8a',
+    gray: '#707070',
     blue: '#1d4ed8',
     brown: '#7c2d12',
     pinkGuide: '#ffcccc',

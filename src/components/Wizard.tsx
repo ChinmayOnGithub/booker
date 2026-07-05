@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   BookProject,
   PageDefinition,
@@ -11,7 +11,7 @@ import {
   VisualElement,
   PUBLISHING_TRIM_SIZES,
 } from '../types/publishing';
-import { compileBook } from '../utils/layoutEngine';
+import { compileBook, migratePageOverrides } from '../utils/layoutEngine';
 import { validateBook } from '../utils/validationEngine';
 import { renderPDF } from '../utils/pdfEngine';
 import { PreviewRenderer } from './PreviewRenderer';
@@ -38,6 +38,9 @@ import {
   Save,
   FileDown,
 } from 'lucide-react';
+
+/** Round to 2 decimal places to prevent sub-pixel drift */
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 const TYPOGRAPHY_PRESETS = {
   classic: {
@@ -145,6 +148,7 @@ const DEFAULT_PROJECT: BookProject = {
     bold: false,
     italic: false,
     smallCaps: false,
+    startPageNumberAtBody: true,
   },
   assets: [],
   sections: [
@@ -166,12 +170,168 @@ const DEFAULT_PROJECT: BookProject = {
   },
 };
 
+const AUTOSAVE_KEY = 'booker_project_autosave';
+const AUTOSAVE_DEBOUNCE_MS = 1000;
+
 export const Wizard: React.FC = () => {
   const [config, setConfig] = useState<BookProject>({ ...DEFAULT_PROJECT });
+  const [activeMobileView, setActiveMobileView] = useState<'settings' | 'preview'>('settings');
   const [step, setStep] = useState<number>(1);
   const [previewPageIndex, setPreviewPageIndex] = useState<number>(0);
   const [showBleedGuides, setShowBleedGuides] = useState<boolean>(true);
   const [zoom, setZoom] = useState<number>(1);
+
+  // Load state from sessionStorage/localStorage on client mount to prevent hydration mismatch
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const savedStep = sessionStorage.getItem('booker_step');
+        if (savedStep) setStep(Number(savedStep));
+
+        const savedPage = sessionStorage.getItem('booker_previewPageIndex');
+        if (savedPage) setPreviewPageIndex(Number(savedPage));
+
+        const savedZoom = sessionStorage.getItem('booker_zoom');
+        if (savedZoom) setZoom(Number(savedZoom));
+
+        const savedConfig = localStorage.getItem(AUTOSAVE_KEY);
+        if (savedConfig) {
+          const parsed = JSON.parse(savedConfig) as BookProject;
+          if (parsed.format === 'bookproj') {
+            setConfig(parsed);
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to restore wizard state from storage:', e);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('booker_step', String(step));
+    }
+  }, [step]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('booker_previewPageIndex', String(previewPageIndex));
+    }
+  }, [previewPageIndex]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('booker_zoom', String(zoom));
+    }
+  }, [zoom]);
+
+  // Debounced autosave to localStorage (Tasks 25 & 58)
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+    }
+    autosaveTimerRef.current = setTimeout(() => {
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(config));
+        } catch {
+          // localStorage full or unavailable — silently skip
+        }
+      }
+    }, AUTOSAVE_DEBOUNCE_MS);
+    return () => {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+      }
+    };
+  }, [config]);
+
+  // Undo/Redo history stack (Task 35 & 97)
+  const [history, setHistory] = useState<BookProject[]>([]);
+  const [redoHistory, setRedoHistory] = useState<BookProject[]>([]);
+  const historyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastConfigPushedRef = useRef<string>(JSON.stringify(config));
+
+  const saveToHistory = useCallback((nextConfig: BookProject) => {
+    const nextStr = JSON.stringify(nextConfig);
+    if (nextStr === lastConfigPushedRef.current) return;
+    
+    setHistory((prev) => {
+      const parsedCurrent = JSON.parse(lastConfigPushedRef.current) as BookProject;
+      const updated = [...prev, parsedCurrent];
+      if (updated.length > 50) updated.shift();
+      return updated;
+    });
+    setRedoHistory([]);
+    lastConfigPushedRef.current = nextStr;
+  }, []);
+
+  useEffect(() => {
+    if (historyTimerRef.current) {
+      clearTimeout(historyTimerRef.current);
+    }
+    historyTimerRef.current = setTimeout(() => {
+      saveToHistory(config);
+    }, 600);
+    return () => {
+      if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+    };
+  }, [config, saveToHistory]);
+
+  const handleUndo = useCallback(() => {
+    setHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      setRedoHistory((r) => [...r, config]);
+      lastConfigPushedRef.current = JSON.stringify(previous);
+      setConfig(previous);
+      return prev.slice(0, -1);
+    });
+  }, [config]);
+
+  const handleRedo = useCallback(() => {
+    setRedoHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setHistory((h) => [...h, config]);
+      lastConfigPushedRef.current = JSON.stringify(next);
+      setConfig(next);
+      return prev.slice(0, -1);
+    });
+  }, [config]);
+
+  const undoRef = useRef(handleUndo);
+  const redoRef = useRef(handleRedo);
+
+  useEffect(() => {
+    undoRef.current = handleUndo;
+    redoRef.current = handleRedo;
+  }, [handleUndo, handleRedo]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const isZ = e.key.toLowerCase() === 'z';
+      const isY = e.key.toLowerCase() === 'y';
+      const isCmdOrCtrl = e.metaKey || e.ctrlKey;
+      
+      if (isCmdOrCtrl && isZ) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          redoRef.current();
+        } else {
+          undoRef.current();
+        }
+      } else if (isCmdOrCtrl && isY) {
+        e.preventDefault();
+        redoRef.current();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportFilename, setExportFilename] = useState<string>('');
   const [selectedOverridePageIndex, setSelectedOverridePageIndex] = useState<number>(1);
@@ -187,6 +347,7 @@ export const Wizard: React.FC = () => {
     italic?: boolean;
     color?: string;
   } | null>(null);
+  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
 
   const pages = useMemo<PageDefinition[]>(() => {
     return compileBook(config);
@@ -227,10 +388,30 @@ export const Wizard: React.FC = () => {
   };
 
   const toggleSection = (template: string, enabled: boolean) => {
-    setConfig((prev) => ({
-      ...prev,
-      sections: prev.sections.map((s) => (s.template === template ? { ...s, enabled } : s)),
-    }));
+    if (!enabled) {
+      const targetSection = config.sections.find((s) => s.template === template);
+      if (targetSection) {
+        const hasOverrides = pages.some(
+          (p) => p.sectionId === targetSection.id && config.pageOverrides[p.pageIndex] !== undefined
+        );
+        if (hasOverrides) {
+          const confirmDisable = typeof window !== 'undefined' && window.confirm(
+            `Warning: Disabling the "${targetSection.name}" section will permanently delete all customized page overrides within it. Do you want to proceed?`
+          );
+          if (!confirmDisable) return;
+        }
+      }
+    }
+
+    setConfig((prev) => {
+      const newSections = prev.sections.map((s) => (s.template === template ? { ...s, enabled } : s));
+      const migratedOverrides = migratePageOverrides(prev, newSections);
+      return {
+        ...prev,
+        sections: newSections,
+        pageOverrides: migratedOverrides,
+      };
+    });
   };
 
   const isSectionEnabled = (template: string) => {
@@ -238,12 +419,59 @@ export const Wizard: React.FC = () => {
   };
 
   const updateSectionRepeat = (typeOrTemplate: string, repeatCount: number) => {
+    setConfig((prev) => {
+      const newSections = prev.sections.map((s) =>
+        s.type === typeOrTemplate || s.template === typeOrTemplate ? { ...s, repeatCount } : s
+      );
+      const migratedOverrides = migratePageOverrides(prev, newSections);
+      return {
+        ...prev,
+        sections: newSections,
+        pageOverrides: migratedOverrides,
+      };
+    });
+  };
+
+  const moveSection = (index: number, direction: 'up' | 'down') => {
+    const nextIndex = direction === 'up' ? index - 1 : index + 1;
+    if (nextIndex < 0 || nextIndex >= config.sections.length) return;
+
+    const updatedSections = [...config.sections];
+    const temp = updatedSections[index];
+    updatedSections[index] = updatedSections[nextIndex];
+    updatedSections[nextIndex] = temp;
+
+    const migratedOverrides = migratePageOverrides(config, updatedSections);
+
     setConfig((prev) => ({
       ...prev,
-      sections: prev.sections.map((s) =>
-        s.type === typeOrTemplate || s.template === typeOrTemplate ? { ...s, repeatCount } : s
-      ),
+      sections: updatedSections,
+      pageOverrides: migratedOverrides,
     }));
+  };
+
+  const handleDragStart = (index: number) => {
+    setDraggedIndex(index);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+  };
+
+  const handleDrop = (index: number) => {
+    if (draggedIndex === null) return;
+    const updatedSections = [...config.sections];
+    const [draggedItem] = updatedSections.splice(draggedIndex, 1);
+    updatedSections.splice(index, 0, draggedItem);
+
+    const migratedOverrides = migratePageOverrides(config, updatedSections);
+
+    setConfig((prev) => ({
+      ...prev,
+      sections: updatedSections,
+      pageOverrides: migratedOverrides,
+    }));
+    setDraggedIndex(null);
   };
 
   const updatePageOverride = (pageIndex: number, overrideUpdates: Partial<PageOverride>) => {
@@ -273,7 +501,14 @@ export const Wizard: React.FC = () => {
     });
   };
 
-  const applyPreset = (preset: 'chess' | 'sys-design' | 'notebook' | 'planner') => {
+  const applyPreset = (preset: 'chess' | 'sys-design' | 'notebook' | 'planner' | 'composition') => {
+    if (Object.keys(config.pageOverrides).length > 0) {
+      const confirmChange = typeof window !== 'undefined' && window.confirm(
+        'Warning: Applying a new book preset will overwrite your current sections and clear all customized page overrides. Do you want to proceed?'
+      );
+      if (!confirmChange) return;
+    }
+
     const templateData = BOOK_PRESETS[preset];
     if (templateData) {
       setConfig((prev) => ({
@@ -292,6 +527,7 @@ export const Wizard: React.FC = () => {
           ...templateData.theme,
         },
         sections: templateData.sections || prev.sections,
+        pageOverrides: {},
       } as unknown as BookProject));
     } else {
       setConfig({ ...DEFAULT_PROJECT });
@@ -327,6 +563,13 @@ export const Wizard: React.FC = () => {
   };
 
   const handleTypographyPreset = (preset: keyof typeof TYPOGRAPHY_PRESETS) => {
+    if (Object.keys(config.pageOverrides).length > 0) {
+      const confirmChange = typeof window !== 'undefined' && window.confirm(
+        'Warning: Changing the typography preset will apply new fonts globally. This will keep your customized page overrides, but text alignment and width calculations might shift. Do you want to proceed?'
+      );
+      if (!confirmChange) return;
+    }
+
     const details = TYPOGRAPHY_PRESETS[preset];
     setConfig((prev) => ({
       ...prev,
@@ -347,14 +590,22 @@ export const Wizard: React.FC = () => {
     handleExportBookproj();
   };
 
-  const isValidProject = (obj: any): obj is BookProject => {
+  const isValidProject = (obj: unknown): obj is BookProject => {
+    if (!obj || typeof obj !== 'object') return false;
+    const p = obj as Record<string, unknown>;
     return (
-      obj &&
-      typeof obj.metadata === 'object' &&
-      typeof obj.metadata.title === 'string' &&
-      typeof obj.printing === 'object' &&
-      typeof obj.printing.pageCount === 'number' &&
-      Array.isArray(obj.sections)
+      p.format === 'bookproj' &&
+      typeof p.metadata === 'object' && p.metadata !== null &&
+      typeof (p.metadata as Record<string, unknown>).title === 'string' &&
+      typeof p.printing === 'object' && p.printing !== null &&
+      typeof (p.printing as Record<string, unknown>).pageCount === 'number' &&
+      typeof (p.printing as Record<string, unknown>).trimSize === 'string' &&
+      typeof p.typography === 'object' && p.typography !== null &&
+      typeof p.theme === 'object' && p.theme !== null &&
+      Array.isArray(p.sections) &&
+      (p.sections as unknown[]).every(
+        (s) => typeof s === 'object' && s !== null && typeof (s as Record<string, unknown>).id === 'string'
+      )
     );
   };
 
@@ -384,6 +635,9 @@ export const Wizard: React.FC = () => {
       setConfig({ ...DEFAULT_PROJECT });
       setStep(1);
       setPreviewPageIndex(0);
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem(AUTOSAVE_KEY);
+      }
     }
   };
 
@@ -449,21 +703,75 @@ export const Wizard: React.FC = () => {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 items-start w-full h-full flex-1">
+    <div className="flex flex-col w-full h-full flex-1">
+      {/* Mobile Toggle Bar (Task 33) - visible only on screens < lg */}
+      <div className="flex lg:hidden border-b border-gray-200 bg-white">
+        <button
+          onClick={() => setActiveMobileView('settings')}
+          className={`flex-1 py-2.5 text-xs font-bold uppercase tracking-wider transition-colors ${
+            activeMobileView === 'settings'
+              ? 'bg-black text-white'
+              : 'text-gray-500 hover:bg-gray-100'
+          }`}
+          aria-label="Show settings panel"
+        >
+          <Settings className="w-3.5 h-3.5 inline-block mr-1.5 -mt-0.5" />
+          Settings
+        </button>
+        <button
+          onClick={() => setActiveMobileView('preview')}
+          className={`flex-1 py-2.5 text-xs font-bold uppercase tracking-wider transition-colors ${
+            activeMobileView === 'preview'
+              ? 'bg-black text-white'
+              : 'text-gray-500 hover:bg-gray-100'
+          }`}
+          aria-label="Show preview panel"
+        >
+          <Eye className="w-3.5 h-3.5 inline-block mr-1.5 -mt-0.5" />
+          Preview
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 items-start w-full h-full flex-1 min-h-0">
       {/* Configuration Column (Left) */}
-      <div className="bg-white border-r border-gray-150 flex flex-col sm:flex-row overflow-hidden h-full">
+      <div className={`bg-white border-r border-gray-150 flex flex-col sm:flex-row overflow-hidden h-full ${activeMobileView !== 'settings' ? 'hidden lg:flex' : ''}`}>
         
         {/* Vertical Sidebar */}
         <div className="w-full sm:w-40 md:w-48 bg-gray-50/80 border-r border-gray-150 flex-shrink-0 flex flex-col">
           <div className="p-4 border-b border-gray-150 flex items-center justify-between">
             <h2 className="font-bold text-sm text-gray-900">Settings</h2>
-            <button
-              onClick={handleResetProject}
-              className="text-[10px] text-gray-400 hover:text-red-600 font-bold transition-colors cursor-pointer"
-              title="Reset Project to default"
-            >
-              Reset
-            </button>
+            <div className="flex items-center space-x-1.5">
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={history.length === 0}
+                className="text-[10px] text-gray-400 hover:text-black font-semibold disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                title="Undo last action"
+                aria-label="Undo"
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={redoHistory.length === 0}
+                className="text-[10px] text-gray-400 hover:text-black font-semibold disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                title="Redo undone action"
+                aria-label="Redo"
+              >
+                Redo
+              </button>
+              <span className="text-[10px] text-gray-300">|</span>
+              <button
+                type="button"
+                onClick={handleResetProject}
+                className="text-[10px] text-gray-400 hover:text-red-600 font-bold transition-colors cursor-pointer"
+                title="Reset Project to default"
+                aria-label="Reset Project"
+              >
+                Reset
+              </button>
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto py-3 custom-scrollbar">
             {/* Category: Project */}
@@ -517,12 +825,22 @@ export const Wizard: React.FC = () => {
               <button
                 onClick={() => applyPreset('notebook')}
                 className={`p-3 rounded-lg border text-xs font-semibold text-center transition-all ${
-                  config.metadata.interiorType === 'notebook'
+                  config.metadata.interiorType === 'notebook' && config.printing.trimSize !== '7.5x9.75'
                     ? 'border-black bg-black text-white'
                     : 'border-gray-200 hover:bg-gray-50'
                 }`}
               >
                 Standard Notebook
+              </button>
+              <button
+                onClick={() => applyPreset('composition')}
+                className={`p-3 rounded-lg border text-xs font-semibold text-center transition-all ${
+                  config.printing.trimSize === '7.5x9.75'
+                    ? 'border-black bg-black text-white'
+                    : 'border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                Composition Book (7.5″ x 9.75″)
               </button>
               <button
                 onClick={() => applyPreset('planner')}
@@ -592,6 +910,7 @@ export const Wizard: React.FC = () => {
                   <option value="5.5x8.5">5.5 x 8.5 inches</option>
                   <option value="6x9">6 x 9 inches</option>
                   <option value="7x10">7 x 10 inches</option>
+                  <option value="7.5x9.75">7.5 x 9.75 inches (Composition)</option>
                   <option value="8.5x11">8.5 x 11 inches</option>
                 </select>
               </div>
@@ -629,9 +948,18 @@ export const Wizard: React.FC = () => {
                   max="800"
                   value={config.printing.pageCount}
                   onChange={(e) => {
-                    const val = Math.max(24, Math.min(800, Number(e.target.value)));
+                    const rawVal = e.target.value;
+                    const num = rawVal === '' ? 80 : Number(rawVal);
+                    const val = Math.max(24, Math.min(828, isNaN(num) ? 80 : num));
                     updateNested('printing', { pageCount: val });
-                    updateSectionRepeat('body', val);
+                    const bodySec = config.sections.find((s) => s.type === 'body');
+                    if (bodySec) {
+                      const otherPages = config.sections
+                        .filter((s) => s.id !== bodySec.id && s.enabled)
+                        .reduce((acc, s) => acc + s.repeatCount, 0);
+                      const bodyRepeat = Math.max(4, val - otherPages);
+                      updateSectionRepeat(bodySec.id, bodyRepeat);
+                    }
                   }}
                   className="mt-1 w-full rounded border border-gray-300 p-2 text-sm"
                 />
@@ -792,6 +1120,74 @@ export const Wizard: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              <div className="p-3 bg-zinc-50 rounded-xl border border-zinc-200">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">Arrange Compilation Order</h3>
+                <p className="text-[10px] text-gray-400 mb-3">
+                  Drag and drop sections or use the arrows to set their compilation order in the final book.
+                </p>
+                <div className="space-y-1.5">
+                  {config.sections.map((sec, idx) => (
+                    <div
+                      key={sec.id}
+                      draggable
+                      onDragStart={() => handleDragStart(idx)}
+                      onDragOver={handleDragOver}
+                      onDrop={() => handleDrop(idx)}
+                      className={`flex items-center justify-between p-2 border rounded bg-white text-xs shadow-sm transition-all cursor-move select-none ${
+                        !sec.enabled ? 'opacity-40 border-dashed border-gray-200 bg-gray-50' : 'border-zinc-200 hover:border-black'
+                      } ${draggedIndex === idx ? 'bg-zinc-100 ring-2 ring-black scale-95 border-solid' : ''}`}
+                    >
+                      <div className="flex items-center space-x-2">
+                        <div className="flex flex-col space-y-0.5 text-gray-300">
+                          <span className="text-[7px]">⚎</span>
+                        </div>
+                        <span className="font-semibold text-zinc-800">
+                          {idx + 1}. {sec.name}
+                        </span>
+                        <span className="text-[9px] px-1 bg-gray-100 rounded text-gray-500 font-mono">
+                          {sec.template}
+                        </span>
+                      </div>
+                      <div className="flex items-center space-x-1">
+                        <button
+                          type="button"
+                          onClick={() => moveSection(idx, 'up')}
+                          disabled={idx === 0}
+                          className="px-1.5 py-1 border rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed font-bold"
+                          title="Move up"
+                        >
+                          ▲
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveSection(idx, 'down')}
+                          disabled={idx === config.sections.length - 1}
+                          className="px-1.5 py-1 border rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed font-bold"
+                          title="Move down"
+                        >
+                          ▼
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clone = { ...sec, id: `sec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: `${sec.name} (Copy)` };
+                            setConfig(prev => ({
+                              ...prev,
+                              sections: [...prev.sections.slice(0, idx + 1), clone, ...prev.sections.slice(idx + 1)],
+                            }));
+                          }}
+                          className="px-1.5 py-1 border rounded hover:bg-gray-100 text-[9px] font-bold"
+                          title="Duplicate section"
+                          aria-label={`Duplicate ${sec.name} section`}
+                        >
+                          ⧉
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -842,6 +1238,36 @@ export const Wizard: React.FC = () => {
                       onChange={(e) => updateNested('metadata', { publisher: e.target.value })}
                       className="w-full text-xs p-1.5 border rounded bg-white"
                     />
+                  </div>
+                </div>
+              )}
+
+              {isSectionEnabled('dedication') && (
+                <div className="p-3 bg-gray-50 rounded-xl border space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500">Dedication Page Content</h3>
+                  <div>
+                    <label className="text-[10px] font-bold text-gray-500">Dedication Text</label>
+                    <textarea
+                      value={
+                        (config.sections.find(s => s.template === 'dedication')?.settings.dedicationText as string) || ''
+                      }
+                      onChange={(e) => {
+                        setConfig(prev => ({
+                          ...prev,
+                          sections: prev.sections.map(s =>
+                            s.template === 'dedication'
+                              ? { ...s, settings: { ...s.settings, dedicationText: e.target.value } }
+                              : s
+                          ),
+                        }));
+                      }}
+                      placeholder='"Dedicated to the pursuit of curiosity."'
+                      className="w-full text-xs p-1.5 border rounded bg-white resize-none"
+                      rows={3}
+                      maxLength={300}
+                      aria-label="Dedication page text"
+                    />
+                    <span className="text-[9px] text-gray-400 mt-0.5 block">Leave blank for default text.</span>
                   </div>
                 </div>
               )}
@@ -901,6 +1327,23 @@ export const Wizard: React.FC = () => {
                 Presets lock font-family pairings, guaranteeing standard <strong>WYSIWYG parity</strong> in preview and PDF.
               </span>
             </div>
+            <div className="flex items-center space-x-3 p-3 bg-gray-50 border border-gray-150 rounded-lg">
+              <input
+                type="checkbox"
+                checked={config.typography.startPageNumberAtBody ?? false}
+                onChange={(e) => updateNested('typography', { startPageNumberAtBody: e.target.checked })}
+                className="rounded border-gray-300 text-black h-4 w-4 accent-black"
+                id="chk-pagenum-body"
+              />
+              <div>
+                <label htmlFor="chk-pagenum-body" className="text-xs font-bold cursor-pointer text-gray-700 block">
+                  Start Page Numbering at Body Page 1
+                </label>
+                <span className="text-[10px] text-gray-400 block mt-0.5">
+                  Suppresses page index count on front matter sections (Standard publishing practice).
+                </span>
+              </div>
+            </div>
           </div>
         )}
 
@@ -920,10 +1363,15 @@ export const Wizard: React.FC = () => {
                 <select
                   value={config.sections.find((s) => s.type === 'body')?.template || 'ruled'}
                   onChange={(e) => {
-                    setConfig((prev) => ({
-                      ...prev,
-                      sections: prev.sections.map((s) => (s.type === 'body' ? { ...s, template: e.target.value } : s)),
-                    }));
+                    setConfig((prev) => {
+                      const newSections = prev.sections.map((s) => (s.type === 'body' ? { ...s, template: e.target.value } : s));
+                      const migratedOverrides = migratePageOverrides(prev, newSections);
+                      return {
+                        ...prev,
+                        sections: newSections,
+                        pageOverrides: migratedOverrides,
+                      };
+                    });
                   }}
                   className="mt-1 w-full rounded border border-gray-300 p-2 text-xs bg-white"
                 >
@@ -942,6 +1390,7 @@ export const Wizard: React.FC = () => {
                   <option value="music-sheet">Music Sheet</option>
                   <option value="calligraphy">Calligraphy</option>
                   <option value="chess">Chess Board</option>
+                  <option value="sketchbook">Sketchbook Frame</option>
                   <option value="split">Split Diagram</option>
                 </select>
               </div>
@@ -978,7 +1427,16 @@ export const Wizard: React.FC = () => {
                 <input
                   type="number"
                   value={config.theme.lineSpacing}
-                  onChange={(e) => updateNested('theme', { lineSpacing: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const rawVal = e.target.value;
+                    if (rawVal === '') {
+                      updateNested('theme', { lineSpacing: 22 });
+                    } else {
+                      const num = Number(rawVal);
+                      const clamped = Math.max(5, Math.min(150, isNaN(num) ? 22 : num));
+                      updateNested('theme', { lineSpacing: clamped });
+                    }
+                  }}
                   className="mt-1 w-full rounded border border-gray-300 p-2 text-xs"
                 />
               </div>
@@ -1000,19 +1458,53 @@ export const Wizard: React.FC = () => {
 
             <div className="space-y-4">
               <div className="p-3 bg-gray-50 rounded-xl border border-gray-150 space-y-3">
-                <div>
-                  <label className="block text-[10px] font-bold text-gray-500">Select Page to Customize</label>
-                  <select
-                    value={selectedOverridePageIndex}
-                    onChange={(e) => setSelectedOverridePageIndex(Number(e.target.value))}
-                    className="mt-1 w-full text-xs p-2 border rounded bg-white"
-                  >
-                    {pages.map((p) => (
-                      <option key={p.pageIndex} value={p.pageIndex}>
-                        Page {p.pageIndex} ({p.isFrontMatter ? 'Front Matter' : p.isBackMatter ? 'Back Matter' : 'Body Page'})
-                      </option>
-                    ))}
-                  </select>
+                <div className="space-y-1.5">
+                  <label className="block text-[10px] font-bold text-gray-500">Customized Page Number</label>
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOverridePageIndex((idx) => Math.max(1, idx - 1))}
+                      disabled={selectedOverridePageIndex <= 1}
+                      className="px-2.5 py-2 border border-gray-200 rounded-lg hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed text-sm font-semibold transition-colors bg-white"
+                      title="Previous page"
+                    >
+                      &larr;
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={pages.length}
+                      value={selectedOverridePageIndex}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(pages.length, Number(e.target.value) || 1));
+                        setSelectedOverridePageIndex(val);
+                      }}
+                      className="w-20 text-center px-3 py-2 border rounded-lg text-sm bg-white"
+                    />
+                    <span className="text-xs text-gray-400">/ {pages.length} pages</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOverridePageIndex((idx) => Math.min(pages.length, idx + 1))}
+                      disabled={selectedOverridePageIndex >= pages.length}
+                      className="px-2.5 py-2 border border-gray-200 rounded-lg hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed text-sm font-semibold transition-colors bg-white"
+                      title="Next page"
+                    >
+                      &rarr;
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const curIdx = Math.max(1, Math.min(pages.length, previewPageIndex + 1));
+                        setSelectedOverridePageIndex(curIdx);
+                      }}
+                      className="px-3 py-2 border border-gray-200 rounded-lg hover:bg-gray-100 text-xs font-semibold transition-colors bg-white text-zinc-600 cursor-pointer ml-auto"
+                    >
+                      Sync Preview
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-gray-400 mt-1">
+                    Currently editing: <strong className="text-gray-600">Page {selectedOverridePageIndex}</strong> ({pages[selectedOverridePageIndex - 1]?.isFrontMatter ? 'Front Matter' : pages[selectedOverridePageIndex - 1]?.isBackMatter ? 'Back Matter' : 'Body Page'})
+                  </p>
                 </div>
 
                 <div className="flex items-center space-x-2 p-1">
@@ -1045,6 +1537,7 @@ export const Wizard: React.FC = () => {
                         <option value="chess">Chess grid</option>
                         <option value="dot-grid">Dot grid</option>
                         <option value="split">Split grid/ruled</option>
+                        <option value="sketchbook">Sketchbook Frame</option>
                         <option value="checklist">Checklist staves</option>
                       </select>
                     </div>
@@ -1056,7 +1549,16 @@ export const Wizard: React.FC = () => {
                         min="10"
                         max="100"
                         value={config.pageOverrides[selectedOverridePageIndex]?.customSpacing || ''}
-                        onChange={(e) => updatePageOverride(selectedOverridePageIndex, { customSpacing: e.target.value ? Number(e.target.value) : undefined })}
+                        onChange={(e) => {
+                          const rawVal = e.target.value;
+                          if (rawVal === '') {
+                            updatePageOverride(selectedOverridePageIndex, { customSpacing: undefined });
+                          } else {
+                            const num = Number(rawVal);
+                            const clamped = Math.max(5, Math.min(150, isNaN(num) ? 22 : num));
+                            updatePageOverride(selectedOverridePageIndex, { customSpacing: clamped });
+                          }
+                        }}
                         placeholder="e.g. 22"
                         className="mt-1 w-full text-xs p-2 border rounded bg-white"
                       />
@@ -1066,11 +1568,15 @@ export const Wizard: React.FC = () => {
                       <label className="block text-[10px] font-bold text-gray-500">Custom Page Header</label>
                       <input
                         type="text"
+                        maxLength={64}
                         value={config.pageOverrides[selectedOverridePageIndex]?.customHeader || ''}
                         onChange={(e) => updatePageOverride(selectedOverridePageIndex, { customHeader: e.target.value || undefined })}
                         placeholder="(Use book title)"
                         className="mt-1 w-full text-xs p-2 border rounded bg-white"
                       />
+                      <span className="text-[9px] text-gray-400 block mt-0.5">
+                        {(config.pageOverrides[selectedOverridePageIndex]?.customHeader || '').length}/64 characters
+                      </span>
                     </div>
 
                     <div>
@@ -1091,11 +1597,15 @@ export const Wizard: React.FC = () => {
                       <label className="block text-[10px] font-bold text-gray-500">Custom Page Footer / Running Text</label>
                       <input
                         type="text"
+                        maxLength={64}
                         value={config.pageOverrides[selectedOverridePageIndex]?.customFooter || ''}
                         onChange={(e) => updatePageOverride(selectedOverridePageIndex, { customFooter: e.target.value || undefined })}
                         placeholder="(e.g. Chapter One notes)"
                         className="mt-1 w-full text-xs p-2 border rounded bg-white"
                       />
+                      <span className="text-[9px] text-gray-400 block mt-0.5">
+                        {(config.pageOverrides[selectedOverridePageIndex]?.customFooter || '').length}/64 characters
+                      </span>
                     </div>
 
                     <div>
@@ -1147,16 +1657,68 @@ export const Wizard: React.FC = () => {
               </div>
             </div>
 
-            {validationReport.errors.length > 0 && (
+            <div className="p-3 bg-zinc-50 border border-gray-200 rounded-lg text-xs space-y-2 mt-4 shadow-sm">
+              <div className="font-bold text-gray-800 uppercase tracking-widest text-[9px]">Estimated Spine Dimensions</div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Spine Width (Inches):</span>
+                <span className="font-semibold text-gray-900">
+                  {(() => {
+                    let spineMultiplier = 0.00225;
+                    if (config.metadata.interiorType === 'color') spineMultiplier = 0.002347;
+                    else if (config.printing.paperType === 'cream') spineMultiplier = 0.0025;
+                    return (pages.length * spineMultiplier).toFixed(4);
+                  })()}″
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Spine Width (Millimeters):</span>
+                <span className="font-semibold text-gray-900">
+                  {(() => {
+                    let spineMultiplier = 0.00225;
+                    if (config.metadata.interiorType === 'color') spineMultiplier = 0.002347;
+                    else if (config.printing.paperType === 'cream') spineMultiplier = 0.0025;
+                    return (pages.length * spineMultiplier * 25.4).toFixed(2);
+                  })()} mm
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Spine Text Status:</span>
+                <span className={`font-semibold ${pages.length >= 80 ? 'text-green-700' : 'text-amber-700'}`}>
+                  {pages.length >= 80 ? 'Allowed (80+ pages)' : 'Not Allowed (<80 pages)'}
+                </span>
+              </div>
+            </div>
+
+            {validationReport.errors.filter(e => e.type === 'error').length > 0 && (
               <div className="space-y-1.5 mt-4">
-                {validationReport.errors.map((err, idx) => (
+                <div className="text-[10px] font-bold text-red-700 uppercase tracking-widest flex items-center space-x-1">
+                  <XCircle className="w-3.5 h-3.5" />
+                  <span>Errors ({validationReport.errors.filter(e => e.type === 'error').length})</span>
+                </div>
+                {validationReport.errors.filter(e => e.type === 'error').map((err, idx) => (
                   <div
-                    key={idx}
-                    className={`p-2.5 rounded-lg border text-xs flex items-start space-x-2 ${
-                      err.type === 'error' ? 'bg-red-50 text-red-950 border-red-200' : 'bg-amber-50 text-amber-950 border-amber-200'
-                    }`}
+                    key={`err-${idx}`}
+                    className="p-2.5 rounded-lg border text-xs flex items-start space-x-2 bg-red-50 text-red-950 border-red-200"
                   >
                     <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    <span>{err.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {validationReport.errors.filter(e => e.type === 'warning').length > 0 && (
+              <div className="space-y-1.5 mt-4">
+                <div className="text-[10px] font-bold text-amber-700 uppercase tracking-widest flex items-center space-x-1">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Warnings ({validationReport.errors.filter(e => e.type === 'warning').length})</span>
+                </div>
+                {validationReport.errors.filter(e => e.type === 'warning').map((err, idx) => (
+                  <div
+                    key={`warn-${idx}`}
+                    className="p-2.5 rounded-lg border text-xs flex items-start space-x-2 bg-amber-50 text-amber-950 border-amber-200"
+                  >
+                    <Info className="w-4 h-4 mt-0.5 flex-shrink-0" />
                     <span>{err.message}</span>
                   </div>
                 ))}
@@ -1304,7 +1866,7 @@ export const Wizard: React.FC = () => {
       </div>
 
       {/* Side-by-side Spread (Right Pane) */}
-      <div className="flex flex-col h-full bg-[#f3f4f6] p-6 lg:p-12 overflow-y-auto">
+      <div className={`flex flex-col h-full bg-[#f3f4f6] p-6 lg:p-12 overflow-y-auto ${activeMobileView !== 'preview' ? 'hidden lg:flex' : ''}`}>
         <div className="flex-1 flex flex-col max-w-5xl mx-auto w-full">
           <div className="flex justify-between items-center mb-4">
             <h3 className="text-md font-bold text-gray-900">Side-by-Side Spread</h3>
@@ -1312,17 +1874,30 @@ export const Wizard: React.FC = () => {
               {/* Zoom controls */}
               <div className="flex items-center space-x-1.5 bg-white border border-gray-200 rounded-lg p-0.5 shadow-xs">
                 <button
-                  onClick={() => setZoom((z) => Math.max(0.5, z - 0.1))}
+                  onClick={() => setZoom((z) => Math.max(0.5, round2(z - 0.1)))}
                   className="px-2 py-0.5 text-[10px] font-extrabold hover:bg-gray-100 rounded cursor-pointer transition-colors text-gray-500 hover:text-black"
                   title="Zoom Out"
+                  aria-label="Zoom out"
                 >
                   -
                 </button>
+                <input
+                  type="range"
+                  min="50"
+                  max="200"
+                  step="5"
+                  value={Math.round(zoom * 100)}
+                  onChange={(e) => setZoom(Number(e.target.value) / 100)}
+                  className="w-20 h-1 accent-black cursor-pointer"
+                  title={`Zoom: ${Math.round(zoom * 100)}%`}
+                  aria-label="Zoom slider"
+                />
                 <span className="text-[9px] font-mono font-bold text-gray-600 px-0.5">{Math.round(zoom * 100)}%</span>
                 <button
-                  onClick={() => setZoom((z) => Math.min(2.0, z + 0.1))}
+                  onClick={() => setZoom((z) => Math.min(2.0, round2(z + 0.1)))}
                   className="px-2 py-0.5 text-[10px] font-extrabold hover:bg-gray-100 rounded cursor-pointer transition-colors text-gray-500 hover:text-black"
                   title="Zoom In"
+                  aria-label="Zoom in"
                 >
                   +
                 </button>
@@ -1475,6 +2050,7 @@ export const Wizard: React.FC = () => {
           </div>
         </div>
       )}
+    </div>
     </div>
   );
 };

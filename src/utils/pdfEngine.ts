@@ -2,6 +2,9 @@ import { jsPDF } from 'jspdf';
 import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement, BookProject } from '../types/publishing';
 import { PUBLISHING_TOKENS } from '../types/tokens';
 
+/** Round to 2 decimal places to prevent sub-pixel drift (Task 28) */
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
 // Keep track of registered fonts in VFS to map them dynamically
 const registeredFonts = new Set<string>();
 
@@ -21,6 +24,25 @@ export async function renderPDF(pages: PageDefinition[], trimSize: TrimSize, pro
     unit: 'pt',
     format: [widthPt, heightPt],
     compress: true,
+  });
+
+  // Enforce CMYK color intent metadata catalog subscription for KDP preflight (Task 08)
+  (doc as any).internal.events.subscribe('putCatalog', () => {
+    (doc as any).internal.out('/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (US Web Coated SWOP v2) /RegistryName (http://www.color.org) /Info (US Web Coated SWOP v2) >>]');
+  });
+
+  // Enforce BleedBox and TrimBox headers for KDP preflight trim verification (Task 27)
+  const trimW = trimDetails.widthPt;
+  const trimH = trimDetails.heightPt;
+  (doc as any).internal.events.subscribe('putPage', (info: { pageNumber: number }) => {
+    if (project.printing.bleed) {
+      const isRight = info.pageNumber % 2 !== 0;
+      const trimX = isRight ? 0 : 9;
+      const trimY = 9;
+      (doc as any).internal.out(`/BleedBox [0 0 ${widthPt} ${heightPt}] /TrimBox [${trimX} ${trimY} ${trimX + trimW} ${trimY + trimH}]`);
+    } else {
+      (doc as any).internal.out(`/BleedBox [0 0 ${widthPt} ${heightPt}] /TrimBox [0 0 ${widthPt} ${heightPt}]`);
+    }
   });
 
   // Map Task 7: Set document properties
@@ -54,20 +76,23 @@ export async function renderPDF(pages: PageDefinition[], trimSize: TrimSize, pro
 
   await Promise.all(fontLoads);
 
-  pages.forEach((page, idx) => {
+  for (let idx = 0; idx < pages.length; idx++) {
+    const page = pages[idx];
     if (idx > 0) {
       doc.addPage();
     }
     
-    if (page.isBlank) {
-      // Draw a very tiny, subtle identifier if needed, otherwise leave completely white for printing
-      return;
+    if (!page.isBlank) {
+      page.elements.forEach((el) => {
+        drawVisualElement(doc, el);
+      });
     }
 
-    page.elements.forEach((el) => {
-      drawVisualElement(doc, el);
-    });
-  });
+    // Yield control back to event loop to keep the UI responsive and let GC execute
+    if (idx % 5 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
 
   return doc;
 }
@@ -84,11 +109,15 @@ async function fetchAndRegisterFont(doc: jsPDF, fontFamily: string, fontStyle: '
   const cssUrl = `https://fonts.googleapis.com/css2?family=${googleFontName}:ital,wght@${fontStyle === 'italic' ? '1' : '0'},${weight}&display=swap`;
   
   try {
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), 3500);
     const cssResponse = await fetch(cssUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-      }
+      },
+      signal: controller.signal
     });
+    clearTimeout(id);
     const cssText = await cssResponse.text();
     
     // Parse the TTF URL
@@ -96,7 +125,10 @@ async function fetchAndRegisterFont(doc: jsPDF, fontFamily: string, fontStyle: '
     if (!ttfUrlMatch) return;
     
     const ttfUrl = ttfUrlMatch[1];
-    const fontResponse = await fetch(ttfUrl);
+    const ttfController = new AbortController();
+    const ttfId = setTimeout(() => ttfController.abort(), 3500);
+    const fontResponse = await fetch(ttfUrl, { signal: ttfController.signal });
+    clearTimeout(ttfId);
     const arrayBuffer = await fontResponse.arrayBuffer();
     
     // Convert to Base64
@@ -120,7 +152,10 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   for (let i = 0; i < len; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
-  return window.btoa(binary);
+  if (typeof btoa !== 'undefined') {
+    return btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
 }
 
 function drawVisualElement(doc: jsPDF, el: VisualElement) {
@@ -155,7 +190,63 @@ function drawVisualElement(doc: jsPDF, el: VisualElement) {
       }
       
       const align = el.align || 'left';
-      doc.text(el.text, el.x, el.y, { align });
+      const textLines = el.text.split('\n');
+      doc.text(textLines, el.x, el.y, { align });
+
+      if (el.linkPageNumber) {
+        textLines.forEach((lineText, lineIdx) => {
+          const leading = el.size * 1.15;
+          const textWidth = doc.getTextWidth(lineText);
+          let startX = el.x;
+          if (align === 'center') {
+            startX = el.x - textWidth / 2;
+          } else if (align === 'right') {
+            startX = el.x - textWidth;
+          }
+          const currentY = el.y + (lineIdx * leading);
+          doc.link(startX, currentY - el.size + 2, textWidth, el.size, { pageNumber: el.linkPageNumber });
+        });
+      }
+
+      if (el.underline || el.strikethrough) {
+        // Line spacing multiplier in jsPDF for doc.text array is 1.15 by default
+        const leading = el.size * 1.15;
+        
+        textLines.forEach((lineText, lineIdx) => {
+          const textWidth = doc.getTextWidth(lineText);
+          let startX = el.x;
+          if (align === 'center') {
+            startX = el.x - textWidth / 2;
+          } else if (align === 'right') {
+            startX = el.x - textWidth;
+          }
+          const endX = startX + textWidth;
+          const currentY = el.y + (lineIdx * leading);
+
+          if (el.color) {
+            const hex = el.color.replace('#', '');
+            const r = parseInt(hex.substring(0, 2), 16);
+            const g = parseInt(hex.substring(2, 4), 16);
+            const b = parseInt(hex.substring(4, 6), 16);
+            doc.setDrawColor(r, g, b);
+          } else {
+            doc.setDrawColor(0, 0, 0);
+          }
+
+          const thickness = Math.max(0.35, el.size * 0.05);
+          doc.setLineWidth(thickness);
+
+          if (el.underline) {
+            const underlineY = currentY + Math.max(1, el.size * 0.1);
+            doc.line(startX, underlineY, endX, underlineY);
+          }
+
+          if (el.strikethrough) {
+            const strikeY = currentY - el.size * 0.3;
+            doc.line(startX, strikeY, endX, strikeY);
+          }
+        });
+      }
       break;
     }
 
@@ -198,6 +289,7 @@ function drawVisualElement(doc: jsPDF, el: VisualElement) {
 
 function drawPattern(doc: jsPDF, el: VisualElement & { type: 'pattern' }) {
   const { x, y, w, h, spacing, thickness, color, dotSize, dotOpacity } = el;
+  if (spacing <= 0) return;
   doc.setDrawColor(color);
   doc.setLineWidth(thickness);
 
@@ -205,13 +297,19 @@ function drawPattern(doc: jsPDF, el: VisualElement & { type: 'pattern' }) {
     case 'blank':
       break;
 
+    case 'sketchbook': {
+      doc.rect(x, y, w, h);
+      doc.rect(x + 3, y + 3, w - 6, h - 6);
+      break;
+    }
+
     case 'ruled':
     case 'college-ruled':
     case 'wide-ruled': {
-      let currY = y + spacing;
-      while (currY <= y + h) {
-        doc.line(x, currY, x + w, currY);
-        currY += spacing;
+      let currY = round2(y + spacing);
+      while (currY <= round2(y + h)) {
+        doc.line(round2(x), currY, round2(x + w), currY);
+        currY = round2(currY + spacing);
       }
       break;
     }
@@ -234,8 +332,8 @@ function drawPattern(doc: jsPDF, el: VisualElement & { type: 'pattern' }) {
       doc.setFillColor(rVal, gVal, bVal);
       doc.setDrawColor(rVal, gVal, bVal);
 
-      for (let currX = x; currX <= x + w; currX += spacing) {
-        for (let currY = y; currY <= y + h; currY += spacing) {
+      for (let currX = round2(x); currX <= round2(x + w); currX = round2(currX + spacing)) {
+        for (let currY = round2(y); currY <= round2(y + h); currY = round2(currY + spacing)) {
           doc.circle(currX, currY, r, 'FD');
         }
       }
@@ -245,24 +343,24 @@ function drawPattern(doc: jsPDF, el: VisualElement & { type: 'pattern' }) {
     case 'graph':
     case 'engineering-grid': {
       // Verticals
-      for (let currX = x; currX <= x + w; currX += spacing) {
-        doc.line(currX, y, currX, y + h);
+      for (let currX = round2(x); currX <= round2(x + w); currX = round2(currX + spacing)) {
+        doc.line(currX, round2(y), currX, round2(y + h));
       }
       // Horizontals
-      for (let currY = y; currY <= y + h; currY += spacing) {
-        doc.line(x, currY, x + w, currY);
+      for (let currY = round2(y); currY <= round2(y + h); currY = round2(currY + spacing)) {
+        doc.line(round2(x), currY, round2(x + w), currY);
       }
       break;
     }
 
     case 'checklist': {
-      let currY = y + spacing;
-      while (currY <= y + h) {
+      let currY = round2(y + spacing);
+      while (currY <= round2(y + h)) {
         // Draw checkbox box
-        doc.rect(x, currY - 8, 8, 8, 'S');
+        doc.rect(round2(x), round2(currY - 8), 8, 8, 'S');
         // Draw line
-        doc.line(x + 15, currY, x + w, currY);
-        currY += spacing;
+        doc.line(round2(x + 15), currY, round2(x + w), currY);
+        currY = round2(currY + spacing);
       }
       break;
     }

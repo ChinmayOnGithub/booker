@@ -1,6 +1,6 @@
 // Scalable Publishing Engine Data Model (.bookproj JSON specification)
 
-export type TrimSize = '5x8' | '5.5x8.5' | '6x9' | '7x10' | '8.5x11';
+export type TrimSize = '5x8' | '5.5x8.5' | '6x9' | '7x10' | '7.5x9.75' | '8.5x11';
 export type PaperType = 'white' | 'cream' | 'color';
 export type MarginType = 'automatic' | 'custom';
 export type PageStyle =
@@ -19,6 +19,7 @@ export type PageStyle =
   | 'music-sheet'
   | 'calligraphy'
   | 'chess'
+  | 'sketchbook'
   | 'split';
 
 export type LineThickness = 'light' | 'medium' | 'dark';
@@ -95,6 +96,7 @@ export interface TypographyConfig {
   bold: boolean;
   italic: boolean;
   smallCaps: boolean;
+  startPageNumberAtBody?: boolean;
 }
 
 // Asset registry to reuse logos, fonts, qr, icons, etc.
@@ -150,8 +152,11 @@ export interface VisualText {
   bold?: boolean;
   italic?: boolean;
   smallCaps?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
   color?: string;
   context?: string;
+  linkPageNumber?: number;
 }
 
 export interface VisualLine {
@@ -221,6 +226,8 @@ export interface PageDefinition {
   isBackMatter: boolean;
   isBlank: boolean;
   elements: VisualElement[];
+  sectionId?: string;
+  sectionRepeatIndex?: number;
 }
 
 export interface ValidationError {
@@ -276,6 +283,13 @@ export const PUBLISHING_TRIM_SIZES: Record<TrimSize, TrimDetails> = {
     widthPt: 504,
     heightPt: 720,
     defaultMargins: { top: 36, bottom: 36, inner: 48, outer: 30 },
+  },
+  '7.5x9.75': {
+    widthInches: 7.5,
+    heightInches: 9.75,
+    widthPt: 540,
+    heightPt: 702,
+    defaultMargins: { top: 36, bottom: 36, inner: 54, outer: 36 },
   },
   '8.5x11': {
     widthInches: 8.5,

@@ -36,7 +36,7 @@ export function compileBook(project: BookProject): PageDefinition[] {
   let pageCounter = 1;
 
   // Helper: Create empty page skeleton
-  const createPageSkeleton = (isFront: boolean, isBack: boolean, isBlank: boolean): PageDefinition => {
+  const createPageSkeleton = (isFront: boolean, isBack: boolean, isBlank: boolean, sectionId?: string, sectionRepeatIndex?: number): PageDefinition => {
     const isRightPage = pageCounter % 2 !== 0;
     const page: PageDefinition = {
       pageIndex: pageCounter,
@@ -45,6 +45,8 @@ export function compileBook(project: BookProject): PageDefinition[] {
       isBackMatter: isBack,
       isBlank,
       elements: [],
+      sectionId,
+      sectionRepeatIndex,
     };
     pageCounter++;
     return page;
@@ -55,7 +57,7 @@ export function compileBook(project: BookProject): PageDefinition[] {
     const isRight = p.isRightPage;
     const useMirror = project.printing.mirrorMargins;
 
-    let leftMargin = useMirror ? (isRight ? margins.inner : margins.outer) : margins.outer;
+    let leftMargin = useMirror ? (isRight ? margins.inner : margins.outer) : margins.inner;
     let rightMargin = useMirror ? (isRight ? margins.outer : margins.inner) : margins.outer;
     let topMargin = margins.top;
     let bottomMargin = margins.bottom;
@@ -130,7 +132,11 @@ export function compileBook(project: BookProject): PageDefinition[] {
     });
 
     // 1. Draw page number
-    const pageNumText = `${p.pageIndex}`;
+    let pageNumText = `${p.pageIndex}`;
+    if (project.typography.startPageNumberAtBody) {
+      const frontMatterCount = pages.filter((prevPage) => prevPage.isFrontMatter).length;
+      pageNumText = `${p.pageIndex - frontMatterCount}`;
+    }
     const pageNumAlign: 'left' | 'center' | 'right' = p.isRightPage ? 'right' : 'left';
     let pageNumX = bounds.x;
     if (pageNumAlign === 'right') {
@@ -186,12 +192,12 @@ export function compileBook(project: BookProject): PageDefinition[] {
     if (sec.type === 'body' && pages.length % 2 !== 0) {
       // If the current page count is odd, the next page would be even (left-hand).
       // Insert a blank page to push the body start to the next right-hand page.
-      pages.push(createPageSkeleton(true, false, true));
+      pages.push(createPageSkeleton(true, false, true, `parity-${sec.id}`, 0));
     }
 
     for (let r = 0; r < sec.repeatCount; r++) {
       const isBlank = sec.template === 'blank';
-      const page = createPageSkeleton(sec.type === 'front', sec.type === 'back', isBlank);
+      const page = createPageSkeleton(sec.type === 'front', sec.type === 'back', isBlank, sec.id, r);
       const bounds = getPageBounds(page);
 
       // Check for Page Overrides
@@ -307,9 +313,12 @@ export function compileBook(project: BookProject): PageDefinition[] {
           );
         } else if (sec.template === 'dedication' && r === 0) {
           // Dedication Page — centred within live area
+          const dedicationText = typeof sec.settings.dedicationText === 'string' && sec.settings.dedicationText.trim()
+            ? sec.settings.dedicationText
+            : '"Dedicated to the pursuit of curiosity."';
           page.elements.push({
             type: 'text',
-            text: '"Dedicated to the pursuit of curiosity."',
+            text: dedicationText,
             x: bounds.x + bounds.w / 2,
             y: bounds.y + bounds.h * 0.42,
             size: project.typography.bodySize + 1,
@@ -359,5 +368,127 @@ export function compileBook(project: BookProject): PageDefinition[] {
     }
   });
 
+  // Pass 2: Handle dynamic Table of Contents (TOC) page content (Task 30 & 88)
+  const sectionStarts: { name: string; pageNumber: number }[] = [];
+  const processedSecIds = new Set<string>();
+
+  pages.forEach((p) => {
+    if (p.sectionId && !processedSecIds.has(p.sectionId)) {
+      processedSecIds.add(p.sectionId);
+      const section = project.sections.find((s) => s.id === p.sectionId);
+      if (
+        section &&
+        section.enabled &&
+        !['titlePage', 'copyright', 'belongsTo', 'toc'].includes(section.template)
+      ) {
+        sectionStarts.push({
+          name: section.name,
+          pageNumber: p.pageIndex + 1,
+        });
+      }
+    }
+  });
+
+  pages.forEach((page) => {
+    const section = page.sectionId ? project.sections.find((s) => s.id === page.sectionId) : null;
+    const isTOCPage = section && section.template === 'toc';
+    if (isTOCPage) {
+      // getPageBounds is defined at line 56 inside compileBook
+      const bounds = getPageBounds(page);
+      page.elements = []; // Clear skeleton elements for this page
+
+      // 1. Draw Title
+      page.elements.push({
+        type: 'text',
+        text: 'Table of Contents',
+        x: bounds.x + bounds.w / 2,
+        y: bounds.y + 40,
+        size: project.typography.titleSize - 2,
+        font: project.typography.titleFont,
+        align: 'center',
+        bold: true,
+        context: 'toc-title',
+      });
+
+      // 2. Draw Table Entries
+      let currY = bounds.y + 80;
+      sectionStarts.forEach((entry) => {
+        if (currY > bounds.y + bounds.h - 40) return; // Prevent layout overflow
+
+        // Section name on the left (clickable)
+        page.elements.push({
+          type: 'text',
+          text: entry.name,
+          x: bounds.x,
+          y: currY,
+          size: project.typography.bodySize,
+          font: project.typography.bodyFont,
+          align: 'left',
+          linkPageNumber: entry.pageNumber,
+        });
+
+        // Page number on the right (clickable)
+        page.elements.push({
+          type: 'text',
+          text: String(entry.pageNumber),
+          x: bounds.x + bounds.w,
+          y: currY,
+          size: project.typography.bodySize,
+          font: project.typography.bodyFont,
+          align: 'right',
+          linkPageNumber: entry.pageNumber,
+        });
+
+        // Dot leaders in between
+        const nameEstimateWidth = entry.name.length * 5.2;
+        const numEstimateWidth = String(entry.pageNumber).length * 5.5;
+        const lineStartX = bounds.x + nameEstimateWidth + 8;
+        const lineEndX = bounds.x + bounds.w - numEstimateWidth - 8;
+        if (lineEndX > lineStartX) {
+          page.elements.push({
+            type: 'line',
+            x1: lineStartX,
+            y1: currY - 1.5,
+            x2: lineEndX,
+            y2: currY - 1.5,
+            thickness: 0.5,
+            color: '#888888',
+            context: 'toc-leader',
+          });
+        }
+
+        currY += 24; // Row vertical padding
+      });
+    }
+  });
+
   return pages;
+}
+
+export function migratePageOverrides(project: BookProject, newSections: BookSection[]): Record<number, PageOverride> {
+  const oldPages = compileBook(project);
+  const newProject = { ...project, sections: newSections };
+  const newPages = compileBook(newProject);
+
+  const overrideMap = new Map<string, PageOverride>();
+  oldPages.forEach((page) => {
+    const override = project.pageOverrides[page.pageIndex];
+    if (override && page.sectionId !== undefined && page.sectionRepeatIndex !== undefined) {
+      const key = `${page.sectionId}:${page.sectionRepeatIndex}`;
+      overrideMap.set(key, override);
+    }
+  });
+
+  const newOverrides: Record<number, PageOverride> = {};
+  newPages.forEach((page) => {
+    if (page.sectionId !== undefined && page.sectionRepeatIndex !== undefined) {
+      const key = `${page.sectionId}:${page.sectionRepeatIndex}`;
+      const override = overrideMap.get(key);
+      if (override) {
+        newOverrides[page.pageIndex] = override;
+      }
+    }
+  });
+
+  return newOverrides;
 }
