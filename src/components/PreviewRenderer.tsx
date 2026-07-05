@@ -1,22 +1,34 @@
 import React from 'react';
-import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement } from '../types/publishing';
+import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement, PrintingConfig } from '../types/publishing';
 import { PUBLISHING_TOKENS } from '../types/tokens';
 
 interface PreviewRendererProps {
   leftPage: PageDefinition | null;
   rightPage: PageDefinition | null;
-  trimSize: TrimSize;
+  printing: PrintingConfig;
   showBleedGuide: boolean;
+  zoom?: number;
+  onElementClick?: (el: VisualElement, pageIndex: number, clientRect: DOMRect) => void;
+  onPageClick?: (pageIndex: number) => void;
 }
 
 export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   leftPage,
   rightPage,
-  trimSize,
+  printing,
   showBleedGuide,
+  zoom = 1,
+  onElementClick,
+  onPageClick,
 }) => {
-  const trimDetails = PUBLISHING_TRIM_SIZES[trimSize];
-  const { widthPt, heightPt, defaultMargins } = trimDetails;
+  const trimDetails = PUBLISHING_TRIM_SIZES[printing.trimSize];
+  let widthPt = trimDetails.widthPt;
+  let heightPt = trimDetails.heightPt;
+  
+  if (printing.bleed) {
+    widthPt += 9;
+    heightPt += 18;
+  }
 
   const aspectRatio = `${widthPt} / ${heightPt}`;
 
@@ -32,30 +44,68 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
       );
     }
 
-    const leftMargin = page.isRightPage ? defaultMargins.inner : defaultMargins.outer;
-    const rightMargin = page.isRightPage ? defaultMargins.outer : defaultMargins.inner;
+    const margins = printing.marginType === 'automatic'
+      ? trimDetails.defaultMargins
+      : printing.customMargins;
+
+    let leftMargin = printing.mirrorMargins ? (page.isRightPage ? margins.inner : margins.outer) : margins.outer;
+    let rightMargin = printing.mirrorMargins ? (page.isRightPage ? margins.outer : margins.inner) : margins.outer;
+    let topMargin = margins.top;
+    let bottomMargin = margins.bottom;
+
+    if (printing.bleed) {
+      topMargin += 9;
+      bottomMargin += 9;
+      if (page.isRightPage) {
+        rightMargin += 9;
+      } else {
+        leftMargin += 9;
+      }
+    }
 
     const pctLeft = (leftMargin / widthPt) * 100;
     const pctRight = (rightMargin / widthPt) * 100;
-    const pctTop = (defaultMargins.top / heightPt) * 100;
-    const pctBottom = (defaultMargins.bottom / heightPt) * 100;
+    const pctTop = (topMargin / heightPt) * 100;
+    const pctBottom = (bottomMargin / heightPt) * 100;
 
     return (
       <div
-        className="relative flex-1 bg-white border border-gray-300 shadow-lg overflow-hidden text-black transition-all"
+        onClick={() => onPageClick?.(page.pageIndex)}
+        className="relative flex-1 bg-white border border-gray-300 shadow-lg overflow-hidden text-black transition-all cursor-pointer hover:border-zinc-800 hover:shadow-xl"
         style={{ aspectRatio }}
       >
         {/* Margin Guide Overlays */}
         {showBleedGuide && (
-          <div
-            className="absolute border border-dashed border-red-200 pointer-events-none"
-            style={{
-              left: `${pctLeft}%`,
-              right: `${pctRight}%`,
-              top: `${pctTop}%`,
-              bottom: `${pctBottom}%`,
-            }}
-          />
+          <div className="absolute inset-0 pointer-events-none z-10 flex flex-col">
+            {/* Top Bleed Zone */}
+            <div className="w-full bg-red-400/20 relative" style={{ height: `${pctTop}%` }}>
+              <span className="absolute top-1 left-2 text-[6px] font-bold text-red-600/70 uppercase tracking-widest">Out of Live / Bleed Area</span>
+            </div>
+            
+            <div className="flex-1 flex w-full">
+              {/* Left Bleed Zone */}
+              <div className="h-full bg-red-400/20 relative" style={{ width: `${pctLeft}%` }}>
+                {page.isRightPage === false && (
+                   <span className="absolute bottom-2 left-2 text-[6px] font-bold text-red-600/70 uppercase tracking-widest origin-bottom-left -rotate-90">Trim Edge</span>
+                )}
+              </div>
+              
+              {/* Safe Live Area (Transparent with Dashed Border) */}
+              <div className="flex-1 border border-dashed border-red-500 relative">
+                 <span className="absolute bottom-1 right-2 text-[6px] font-bold text-red-500/50 uppercase tracking-widest">Safe Live Area</span>
+              </div>
+              
+              {/* Right Bleed Zone */}
+              <div className="h-full bg-red-400/20 relative" style={{ width: `${pctRight}%` }}>
+                 {page.isRightPage === true && (
+                   <span className="absolute bottom-2 right-2 text-[6px] font-bold text-red-600/70 uppercase tracking-widest origin-bottom-right rotate-90">Trim Edge</span>
+                )}
+              </div>
+            </div>
+            
+            {/* Bottom Bleed Zone */}
+            <div className="w-full bg-red-400/20" style={{ height: `${pctBottom}%` }} />
+          </div>
         )}
 
         {/* SVG Drawing Layer */}
@@ -73,7 +123,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
               [ Blank Page ]
             </text>
           ) : (
-            page.elements.map((el, idx) => renderSvgElement(el, idx))
+            page.elements.map((el, idx) => renderSvgElement(el, idx, page.pageIndex, onElementClick))
           )}
         </svg>
 
@@ -88,9 +138,15 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   };
 
   return (
-    <div className="flex flex-col items-center w-full">
+    <div className="flex flex-col items-center w-full overflow-auto max-h-[70vh] custom-scrollbar p-2">
       {/* Side-by-side Spread Container */}
-      <div className="flex w-full space-x-2 bg-gray-50 p-4 rounded-xl border border-gray-200 shadow-inner">
+      <div 
+        className="flex space-x-2 bg-gray-50 p-4 rounded-xl border border-gray-200 shadow-inner transition-all duration-100 ease-out"
+        style={{
+          width: `${zoom * 100}%`,
+          minWidth: '100%',
+        }}
+      >
         {renderSinglePage(leftPage, true)}
         {renderSinglePage(rightPage, false)}
       </div>
@@ -105,7 +161,23 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   );
 };
 
-function renderSvgElement(el: VisualElement, key: number) {
+function renderSvgElement(
+  el: VisualElement,
+  key: number,
+  pageIndex: number,
+  onElementClick?: (el: VisualElement, pageIndex: number, clientRect: DOMRect) => void
+) {
+  const clickHandler = el.context ? (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onElementClick?.(el, pageIndex, e.currentTarget.getBoundingClientRect());
+  } : undefined;
+
+  const interactiveProps = clickHandler ? {
+    onClick: clickHandler,
+    className: "cursor-pointer hover:opacity-60 hover:stroke-amber-600 hover:fill-amber-600 transition-all duration-150",
+  } : {};
+
   switch (el.type) {
     case 'text': {
       const fontStyle = el.italic ? 'italic' : 'normal';
@@ -139,6 +211,7 @@ function renderSvgElement(el: VisualElement, key: number) {
             fontVariant: variant,
             fill: el.color || '#000000',
           }}
+          {...interactiveProps}
         >
           {el.text}
         </text>
@@ -155,6 +228,7 @@ function renderSvgElement(el: VisualElement, key: number) {
           y2={el.y2}
           stroke={el.color}
           strokeWidth={el.thickness}
+          {...interactiveProps}
         />
       );
 
@@ -169,6 +243,7 @@ function renderSvgElement(el: VisualElement, key: number) {
           stroke={el.color}
           strokeWidth={el.thickness || 1}
           fill={el.fill ? el.color : 'transparent'}
+          {...interactiveProps}
         />
       );
 
@@ -181,15 +256,20 @@ function renderSvgElement(el: VisualElement, key: number) {
           r={el.r}
           stroke={el.color}
           fill={el.fill ? el.color : 'transparent'}
+          {...interactiveProps}
         />
       );
 
     case 'pattern':
-      return renderSvgPattern(el, key);
+      return (
+        <g key={key} {...interactiveProps}>
+          {renderSvgPattern(el, key)}
+        </g>
+      );
 
     case 'qr':
       return (
-        <g key={key} transform={`translate(${el.x}, ${el.y})`}>
+        <g key={key} transform={`translate(${el.x}, ${el.y})`} {...interactiveProps}>
           <rect x={0} y={0} width={el.size} height={el.size} stroke="#000000" fill="#ffffff" strokeWidth="1.5" />
           <rect x={0} y={0} width={el.size * 0.25} height={el.size * 0.25} stroke="#000000" fill="none" strokeWidth="1" />
           <rect x={el.size * 0.75} y={0} width={el.size * 0.25} height={el.size * 0.25} stroke="#000000" fill="none" strokeWidth="1" />

@@ -16,7 +16,15 @@ const THICKNESS_MAP = PUBLISHING_TOKENS.lineWeights;
 export function compileBook(project: BookProject): PageDefinition[] {
   const pages: PageDefinition[] = [];
   const trimDetails = PUBLISHING_TRIM_SIZES[project.printing.trimSize];
-  const { widthPt, heightPt, defaultMargins } = trimDetails;
+  let widthPt = trimDetails.widthPt;
+  let heightPt = trimDetails.heightPt;
+  
+  if (project.printing.bleed) {
+    widthPt += 9;  // +0.125" on outer edge
+    heightPt += 18; // +0.125" top and +0.125" bottom
+  }
+
+  const { defaultMargins } = trimDetails;
 
   // Resolve margins
   const margins =
@@ -47,14 +55,26 @@ export function compileBook(project: BookProject): PageDefinition[] {
     const isRight = p.isRightPage;
     const useMirror = project.printing.mirrorMargins;
 
-    const leftMargin = useMirror ? (isRight ? margins.inner : margins.outer) : margins.outer;
-    const rightMargin = useMirror ? (isRight ? margins.outer : margins.inner) : margins.inner;
+    let leftMargin = useMirror ? (isRight ? margins.inner : margins.outer) : margins.outer;
+    let rightMargin = useMirror ? (isRight ? margins.outer : margins.inner) : margins.outer;
+    let topMargin = margins.top;
+    let bottomMargin = margins.bottom;
+
+    if (project.printing.bleed) {
+      topMargin += 9;
+      bottomMargin += 9;
+      if (isRight) {
+        rightMargin += 9; // outer edge bleed on right page
+      } else {
+        leftMargin += 9;  // outer edge bleed on left page
+      }
+    }
 
     return {
       x: leftMargin,
-      y: margins.top,
+      y: topMargin,
       w: widthPt - leftMargin - rightMargin,
-      h: heightPt - margins.top - margins.bottom,
+      h: heightPt - topMargin - bottomMargin,
     };
   };
 
@@ -63,23 +83,37 @@ export function compileBook(project: BookProject): PageDefinition[] {
     if (p.isBlank) return;
 
     const bounds = getPageBounds(p);
-    const headerY = margins.top - PUBLISHING_TOKENS.spacing.headerOffset;
-    const footerY = heightPt - margins.bottom + PUBLISHING_TOKENS.spacing.footerOffset;
+    const headerY = bounds.y + project.typography.headerSize;
+    const footerY = bounds.y + bounds.h - 12;
+
+    const override = project.pageOverrides[p.pageIndex];
 
     // Draw header rule or text
-    const headerText = project.metadata.title;
+    const headerText = override?.customHeader !== undefined ? override.customHeader : project.metadata.title;
     if (headerText) {
-      const align = p.isRightPage ? 'right' : 'left';
+      let align: 'left' | 'center' | 'right' = p.isRightPage ? 'right' : 'left';
+      if (override?.headerAlign) {
+        align = override.headerAlign;
+      }
+
+      let headerX = bounds.x;
+      if (align === 'center') {
+        headerX = bounds.x + bounds.w / 2;
+      } else if (align === 'right') {
+        headerX = bounds.x + bounds.w;
+      }
+
       p.elements.push({
         type: 'text',
         text: headerText.toUpperCase(),
-        x: align === 'right' ? bounds.x + bounds.w : bounds.x,
+        x: headerX,
         y: headerY,
         size: project.typography.headerSize,
         font: project.typography.headerFont,
         align,
         bold: true,
         color: COLOR_MAP.gray,
+        context: 'header',
       });
     }
 
@@ -92,31 +126,66 @@ export function compileBook(project: BookProject): PageDefinition[] {
       y2: footerY - 6,
       thickness: THICKNESS_MAP.light,
       color: COLOR_MAP.gray,
+      context: 'footer',
     });
 
-    // Draw page number
+    // 1. Draw page number
     const pageNumText = `${p.pageIndex}`;
-    const align = p.isRightPage ? 'right' : 'left';
+    const pageNumAlign: 'left' | 'center' | 'right' = p.isRightPage ? 'right' : 'left';
+    let pageNumX = bounds.x;
+    if (pageNumAlign === 'right') {
+      pageNumX = bounds.x + bounds.w;
+    }
     p.elements.push({
       type: 'text',
       text: pageNumText,
-      x: align === 'right' ? bounds.x + bounds.w : bounds.x,
+      x: pageNumX,
       y: footerY + 6,
       size: project.typography.pageNumberSize,
       font: project.typography.pageNumberFont,
-      align,
+      align: pageNumAlign,
       bold: false,
       color: COLOR_MAP.black,
+      context: 'page-number',
     });
+
+    // 2. Draw custom footer override if defined
+    if (override?.customFooter) {
+      let footerAlign: 'left' | 'center' | 'right' = 'center';
+      if (override.footerAlign) {
+        footerAlign = override.footerAlign;
+      }
+
+      let footerX = bounds.x + bounds.w / 2;
+      if (footerAlign === 'left') {
+        footerX = bounds.x;
+      } else if (footerAlign === 'right') {
+        footerX = bounds.x + bounds.w;
+      }
+
+      p.elements.push({
+        type: 'text',
+        text: override.customFooter,
+        x: footerX,
+        y: footerY + 6,
+        size: project.typography.footerSize || 8,
+        font: project.typography.footerFont || project.typography.headerFont,
+        align: footerAlign,
+        bold: false,
+        color: COLOR_MAP.gray,
+        context: 'footer',
+      });
+    }
   };
 
   // Compile active sections
   project.sections.forEach((sec: BookSection) => {
     if (!sec.enabled) return;
 
-    // Check parity alignment before body starts
-    if (sec.type === 'body' && pages.length % 2 === 0) {
-      // If we need to start on an odd page, insert blank page
+    // Check parity alignment before body starts (must start on a right-hand odd page)
+    if (sec.type === 'body' && pages.length % 2 !== 0) {
+      // If the current page count is odd, the next page would be even (left-hand).
+      // Insert a blank page to push the body start to the next right-hand page.
       pages.push(createPageSkeleton(true, false, true));
     }
 
@@ -137,28 +206,31 @@ export function compileBook(project: BookProject): PageDefinition[] {
       // 1. Draw Section Templates
       if (!page.isBlank) {
         if (sec.template === 'titlePage' && r === 0) {
-          // Title Page Layout
+          // Title Page Layout — all coordinates relative to safe live area (bounds)
+          const centerX = bounds.x + bounds.w / 2;
           page.elements.push({
             type: 'text',
             text: project.metadata.title,
-            x: widthPt / 2,
-            y: heightPt * 0.35,
+            x: centerX,
+            y: bounds.y + bounds.h * 0.30,
             size: project.typography.titleSize,
             font: project.typography.titleFont,
             align: 'center',
             bold: true,
+            context: 'title',
           });
 
           if (project.metadata.subtitle) {
             page.elements.push({
               type: 'text',
               text: project.metadata.subtitle,
-              x: widthPt / 2,
-              y: heightPt * 0.42,
+              x: centerX,
+              y: bounds.y + bounds.h * 0.40,
               size: project.typography.subtitleSize,
               font: project.typography.subtitleFont,
               align: 'center',
               italic: true,
+              context: 'subtitle',
             });
           }
 
@@ -166,36 +238,40 @@ export function compileBook(project: BookProject): PageDefinition[] {
             page.elements.push({
               type: 'text',
               text: `By ${project.metadata.author}`,
-              x: widthPt / 2,
-              y: heightPt * 0.65,
+              x: centerX,
+              y: bounds.y + bounds.h * 0.62,
               size: project.typography.bodySize,
               font: project.typography.bodyFont,
               align: 'center',
+              context: 'author',
             });
           }
         } else if (sec.template === 'belongsTo' && r === 0) {
-          // Belongs to Page layout
+          // Belongs-to Page — centred within live area
+          const centerX = bounds.x + bounds.w / 2;
           page.elements.push({
             type: 'text',
             text: 'This book belongs to:',
-            x: widthPt / 2,
-            y: heightPt * 0.4,
+            x: centerX,
+            y: bounds.y + bounds.h * 0.38,
             size: project.typography.subtitleSize,
             font: project.typography.titleFont,
             align: 'center',
             bold: true,
+            context: 'belongsTo',
           });
           page.elements.push({
             type: 'line',
-            x1: widthPt * 0.25,
-            y1: heightPt * 0.5,
-            x2: widthPt * 0.75,
-            y2: heightPt * 0.5,
+            x1: bounds.x + bounds.w * 0.15,
+            y1: bounds.y + bounds.h * 0.50,
+            x2: bounds.x + bounds.w * 0.85,
+            y2: bounds.y + bounds.h * 0.50,
             thickness: THICKNESS_MAP.medium,
             color: COLOR_MAP.black,
+            context: 'belongsTo',
           });
         } else if (sec.template === 'copyright' && r === 0) {
-          // Copyright page
+          // Copyright page — positioned within safe live area
           page.elements.push(
             {
               type: 'text',
@@ -206,6 +282,7 @@ export function compileBook(project: BookProject): PageDefinition[] {
               font: project.typography.titleFont,
               align: 'left',
               bold: true,
+              context: 'copyright',
             },
             {
               type: 'text',
@@ -215,6 +292,7 @@ export function compileBook(project: BookProject): PageDefinition[] {
               size: 9,
               font: project.typography.bodyFont,
               align: 'left',
+              context: 'copyright',
             },
             {
               type: 'text',
@@ -224,33 +302,45 @@ export function compileBook(project: BookProject): PageDefinition[] {
               size: 9,
               font: project.typography.bodyFont,
               align: 'left',
+              context: 'copyright',
             }
           );
         } else if (sec.template === 'dedication' && r === 0) {
-          // Dedication Page
+          // Dedication Page — centred within live area
           page.elements.push({
             type: 'text',
             text: '"Dedicated to the pursuit of curiosity."',
-            x: widthPt / 2,
-            y: heightPt * 0.45,
+            x: bounds.x + bounds.w / 2,
+            y: bounds.y + bounds.h * 0.42,
             size: project.typography.bodySize + 1,
             font: project.typography.bodyFont,
             align: 'center',
             italic: true,
+            context: 'dedication',
           });
         } else if (sec.type === 'body') {
           // Draw standard pattern layout components
           const style = (override?.pageStyle || sec.template || 'blank') as PageStyle;
+          
+          // Shrink template drawing zone vertically to make room for header and footer and prevent overlapping
+          const headerText = override?.customHeader !== undefined ? override.customHeader : project.metadata.title;
+          const hasHeader = !!headerText;
+          const hasFooter = true; // page numbers are always drawn in the footer bounds
+          
+          const patternY = bounds.y + (hasHeader ? 28 : 0);
+          const patternH = bounds.h - (hasHeader ? 28 : 0) - (hasFooter ? 28 : 0);
+
           page.elements.push({
             type: 'pattern',
             style,
             x: bounds.x,
-            y: bounds.y,
+            y: patternY,
             w: bounds.w,
-            h: bounds.h,
+            h: patternH,
             spacing: override?.customSpacing || project.theme.lineSpacing || 22,
             thickness: THICKNESS_MAP[project.theme.lineThickness] || THICKNESS_MAP.light,
             color: COLOR_MAP[project.theme.lineColor] || COLOR_MAP.gray,
+            context: 'body-style',
           });
         }
       }

@@ -65,6 +65,8 @@ export interface BookSection {
 export interface PageOverride {
   customHeader?: string;
   customFooter?: string;
+  headerAlign?: 'left' | 'center' | 'right';
+  footerAlign?: 'left' | 'center' | 'right';
   pageStyle?: PageStyle;
   customSpacing?: number;
   isBlank?: boolean;
@@ -149,6 +151,7 @@ export interface VisualText {
   italic?: boolean;
   smallCaps?: boolean;
   color?: string;
+  context?: string;
 }
 
 export interface VisualLine {
@@ -159,6 +162,7 @@ export interface VisualLine {
   y2: number;
   thickness: number;
   color: string;
+  context?: string;
 }
 
 export interface VisualRect {
@@ -171,6 +175,7 @@ export interface VisualRect {
   fill: boolean;
   color: string;
   thickness?: number;
+  context?: string;
 }
 
 export interface VisualCircle {
@@ -180,6 +185,7 @@ export interface VisualCircle {
   r: number;
   fill: boolean;
   color: string;
+  context?: string;
 }
 
 export interface VisualPattern {
@@ -194,6 +200,7 @@ export interface VisualPattern {
   color: string;
   dotSize?: number;
   dotOpacity?: number;
+  context?: string;
 }
 
 export interface VisualQR {
@@ -202,6 +209,7 @@ export interface VisualQR {
   y: number;
   size: number;
   url: string;
+  context?: string;
 }
 
 export type VisualElement = VisualText | VisualLine | VisualRect | VisualCircle | VisualPattern | VisualQR;

@@ -1,10 +1,20 @@
 import { jsPDF } from 'jspdf';
-import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement } from '../types/publishing';
+import { PageDefinition, TrimSize, PUBLISHING_TRIM_SIZES, VisualElement, BookProject } from '../types/publishing';
 import { PUBLISHING_TOKENS } from '../types/tokens';
 
-export function renderPDF(pages: PageDefinition[], trimSize: TrimSize): jsPDF {
+// Keep track of registered fonts in VFS to map them dynamically
+const registeredFonts = new Set<string>();
+
+export async function renderPDF(pages: PageDefinition[], trimSize: TrimSize, project: BookProject): Promise<jsPDF> {
   const trimDetails = PUBLISHING_TRIM_SIZES[trimSize];
-  const { widthPt, heightPt } = trimDetails;
+  let widthPt = trimDetails.widthPt;
+  let heightPt = trimDetails.heightPt;
+
+  // Match the layout engine: bleed adds 0.125" (9pt) to width and 0.25" (18pt) to height
+  if (project.printing.bleed) {
+    widthPt += 9;
+    heightPt += 18;
+  }
 
   const doc = new jsPDF({
     orientation: widthPt > heightPt ? 'landscape' : 'portrait',
@@ -12,6 +22,37 @@ export function renderPDF(pages: PageDefinition[], trimSize: TrimSize): jsPDF {
     format: [widthPt, heightPt],
     compress: true,
   });
+
+  // Map Task 7: Set document properties
+  doc.setProperties({
+    title: project.metadata.title,
+    author: project.metadata.author,
+    subject: project.metadata.subtitle || '',
+    creator: 'KDP Interior Generator',
+  });
+
+  // Collect all unique fonts used in the project elements
+  const fontDemands = new Set<string>();
+  pages.forEach((page) => {
+    if (page.isBlank) return;
+    page.elements.forEach((el) => {
+      if (el.type === 'text' && el.font) {
+        const style = el.italic ? 'italic' : el.bold ? 'bold' : 'normal';
+        fontDemands.add(JSON.stringify({ family: el.font, style }));
+      }
+    });
+  });
+
+  // Fetch and register custom Google Fonts asynchronously (Task 1 & 6)
+  const fontLoads = Array.from(fontDemands).map(async (demandStr) => {
+    const { family, style } = JSON.parse(demandStr);
+    // Don't fetch standard core fonts
+    if (['helvetica', 'times', 'courier', 'Helvetica', 'Times', 'Courier'].includes(family)) return;
+    
+    await fetchAndRegisterFont(doc, family, style);
+  });
+
+  await Promise.all(fontLoads);
 
   pages.forEach((page, idx) => {
     if (idx > 0) {
@@ -31,17 +72,77 @@ export function renderPDF(pages: PageDefinition[], trimSize: TrimSize): jsPDF {
   return doc;
 }
 
+async function fetchAndRegisterFont(doc: jsPDF, fontFamily: string, fontStyle: 'normal' | 'italic' | 'bold') {
+  const cacheKey = `${fontFamily}-${fontStyle}`;
+  if (registeredFonts.has(cacheKey)) return;
+
+  const googleFontName = fontFamily.replace(/\s+/g, '+');
+  let weight = '400';
+  if (fontStyle === 'bold') weight = '700';
+  
+  // Build Google Fonts CSS url
+  const cssUrl = `https://fonts.googleapis.com/css2?family=${googleFontName}:ital,wght@${fontStyle === 'italic' ? '1' : '0'},${weight}&display=swap`;
+  
+  try {
+    const cssResponse = await fetch(cssUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+      }
+    });
+    const cssText = await cssResponse.text();
+    
+    // Parse the TTF URL
+    const ttfUrlMatch = cssText.match(/url\((https:\/\/fonts\.gstatic\.com\/[^)]+\.ttf)\)/);
+    if (!ttfUrlMatch) return;
+    
+    const ttfUrl = ttfUrlMatch[1];
+    const fontResponse = await fetch(ttfUrl);
+    const arrayBuffer = await fontResponse.arrayBuffer();
+    
+    // Convert to Base64
+    const base64 = arrayBufferToBase64(arrayBuffer);
+    
+    // Add file to VFS
+    const fontFileName = `${fontFamily.replace(/\s+/g, '')}-${fontStyle}.ttf`;
+    doc.addFileToVFS(fontFileName, base64);
+    doc.addFont(fontFileName, fontFamily, fontStyle);
+    
+    registeredFonts.add(cacheKey);
+  } catch (error) {
+    console.warn(`Failed to dynamically load custom font ${fontFamily} (${fontStyle}):`, error);
+  }
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary);
+}
+
 function drawVisualElement(doc: jsPDF, el: VisualElement) {
   switch (el.type) {
     case 'text': {
-      let resolvedFont = 'helvetica';
-      const fontName = el.font || '';
-      if (['EB Garamond', 'Cormorant Garamond', 'Libre Baskerville', 'Source Serif 4', 'Crimson Pro', 'Lora', 'Georgia', 'times', 'Times New Roman'].includes(fontName)) {
-        resolvedFont = 'times';
-      } else if (['courier', 'Courier New', 'monospace', 'IBM Plex Mono', 'JetBrains Mono'].includes(fontName)) {
-        resolvedFont = 'courier';
+      const fontName = el.font || 'Helvetica';
+      const fontStyle = el.italic ? 'italic' : el.bold ? 'bold' : 'normal';
+      const cacheKey = `${fontName}-${fontStyle}`;
+
+      if (registeredFonts.has(cacheKey)) {
+        doc.setFont(fontName, fontStyle);
+      } else {
+        // Fallback to standard standardFonts
+        let resolvedFont = 'helvetica';
+        if (['EB Garamond', 'Cormorant Garamond', 'Libre Baskerville', 'Source Serif 4', 'Crimson Pro', 'Lora', 'Georgia', 'times', 'Times New Roman'].includes(fontName)) {
+          resolvedFont = 'times';
+        } else if (['courier', 'Courier New', 'monospace', 'IBM Plex Mono', 'JetBrains Mono'].includes(fontName)) {
+          resolvedFont = 'courier';
+        }
+        doc.setFont(resolvedFont, fontStyle);
       }
-      doc.setFont(resolvedFont, el.italic ? 'italic' : el.bold ? 'bold' : 'normal');
+
       doc.setFontSize(el.size);
       if (el.color) {
         const hex = el.color.replace('#', '');

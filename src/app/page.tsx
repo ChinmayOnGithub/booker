@@ -8,18 +8,21 @@ export default function Home() {
   return (
     <div className="flex-1 bg-gray-50 flex flex-col min-h-screen text-gray-900 font-sans">
       {/* Premium Header */}
-      <header className="border-b border-gray-150 bg-white sticky top-0 z-50 shadow-sm">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex justify-between items-center">
-          <div className="flex items-center space-x-2.5">
-            <div className="bg-black text-white p-2 rounded-lg">
+      <header className="border-b border-gray-150 bg-white sticky top-0 z-50 shadow-sm py-2">
+        <div className="max-w-[1600px] w-full mx-auto px-4 sm:px-6 lg:px-8 flex justify-between items-center">
+          <div className="flex items-center space-x-3">
+            <div className="bg-black text-white p-2.5 rounded-lg">
               <Book className="w-5 h-5" />
             </div>
             <div>
-              <span className="font-extrabold text-lg tracking-tight text-gray-900">KDP Interior</span>
-              <span className="font-medium text-gray-500 text-xs ml-1.5 bg-gray-100 px-2 py-0.5 rounded-full uppercase">PoC MVP</span>
+              <div className="flex items-center">
+                <h1 className="font-extrabold text-base md:text-lg tracking-tight text-gray-900">Kindle Direct Publishing Interior Generator</h1>
+                <span className="font-bold text-gray-500 text-[9px] ml-2 bg-gray-100 px-2 py-0.5 rounded-full uppercase tracking-wider hidden sm:inline-block">PoC MVP</span>
+              </div>
+              <p className="text-xs text-gray-500 mt-0.5 hidden md:block">Configure KDP-compliant gutters, layouts, and typography. Generate print-ready PDFs instantly.</p>
             </div>
           </div>
-          <div className="flex items-center space-x-6 text-xs font-semibold text-gray-500">
+          <div className="flex items-center space-x-4 text-xs font-semibold text-gray-500 hidden lg:flex">
             <span className="flex items-center"><Shield className="w-3.5 h-3.5 mr-1 text-green-500" /> Browser-Only</span>
             <span className="flex items-center"><CheckCircle className="w-3.5 h-3.5 mr-1 text-green-500" /> KDP Compliant</span>
           </div>
@@ -27,18 +30,7 @@ export default function Home() {
       </header>
 
       {/* Main Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-10">
-        {/* Intro Hero Section */}
-        <div className="mb-10 text-left max-w-3xl">
-          <h1 className="text-3xl font-extrabold text-gray-950 tracking-tight sm:text-4xl">
-            Kindle Direct Publishing Interior Generator
-          </h1>
-          <p className="mt-2 text-md text-gray-600 leading-relaxed">
-            Configure KDP-compliant gutters, page numbering, custom layouts, and content details in real time.
-            Generate print-ready vector PDF files instantly in your browser with zero server uploads.
-          </p>
-        </div>
-
+      <main className="flex-1 w-full mx-auto p-0 flex flex-col h-[calc(100vh-64px)]">
         {/* Wizard Mount */}
         <Wizard />
       </main>
